@@ -1,0 +1,16 @@
+.env
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+logs/
+models/
+*.db
+*.sqlite3
+catboost_info/
+.venv/
+.env
+__pycache__/
+*.pyc
+logs/
+catboost_info/
