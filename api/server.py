@@ -1,31 +1,31 @@
-from __future__ import annotations
-
 import asyncio
-import sys
-from datetime import datetime, timezone
-from typing import Any
+from datetime import datetime
+from pathlib import Path
+import threading
+from typing import Any, Dict, Optional
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 from ai.predictor import SpotAIPredictor
+from ai.trainer import SpotAITrainer
 from analysis.coin_inspector import CoinInspector
 from analysis.scanner import SpotMarketScanner
-from config.settings import settings
+from config.settings import Settings
 from core.logger import get_logger
 from data.binance_client import BinanceDataClient
+from execution.risk_manager import AdvancedRiskManager
 from execution.testnet_executor import SpotTestnetExecutor
 from notifications.telegram_notifier import TelegramNotifier
 from storage.database import SignalDatabase
 from storage.trade_ledger import TradeLedger
 
-logger = get_logger("api.server")
+logger = get_logger("api_server")
 
 app = FastAPI(
-    title="Binance Spot Quant & AI API",
-    description="واجهة برمجية للتحليل الكمي، توقعات الذكاء الاصطناعي المجمّعة، والتنفيذ الفوري الآمن (Spot Only)",
-    version="1.2.0",
+    title="Binance Spot Quantitative AI Trading API",
+    version="3.0.0",
 )
 
 app.add_middleware(
@@ -36,17 +36,35 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# ذاكرة مؤقتة للنماذج المحملة مع تتبع وقت التعديل لإعادة التحميل التلقائي عند التحديث
-_PREDICTOR_CACHE: dict[str, tuple[float, SpotAIPredictor]] = {}
+# كاش النماذج مع مراقبة زمن التعديل st_mtime لإعادة التحميل التلقائي بعد التدريب
+_PREDICTOR_CACHE: Dict[str, tuple[float, SpotAIPredictor]] = {}
+
+# حالة التدريب غير المتزامن
+_training_state: Dict[str, Any] = {
+    "is_training": False,
+    "status": "idle",
+    "timeframe": None,
+    "message": "",
+    "started_at": None,
+    "finished_at": None,
+}
+
+# مدير المخاطر ومراقب الصفقات في الخلفية (المرحلة الثالثة)
+_risk_manager = AdvancedRiskManager()
 
 
-def get_cached_predictor(timeframe: str) -> SpotAIPredictor:
-    tf = timeframe.strip().lower()
-    model_path = settings.base_dir / "models" / f"spot_lgbm_{tf}.joblib"
+@app.on_event("startup")
+async def _on_startup() -> None:
+    _risk_manager.ensure_started()
+
+
+def _get_cached_predictor(timeframe: str) -> SpotAIPredictor:
+    tf = "1m" if timeframe in {"1s", "5s", "15s", "30s"} else timeframe
+    model_path = Path(f"models/spot_lgbm_{tf}.joblib")
     mtime = model_path.stat().st_mtime if model_path.exists() else -1.0
 
     cached = _PREDICTOR_CACHE.get(tf)
-    if cached is not None and cached[0] == mtime:
+    if cached and cached[0] == mtime:
         return cached[1]
 
     predictor = SpotAIPredictor(timeframe=tf)
@@ -54,329 +72,421 @@ def get_cached_predictor(timeframe: str) -> SpotAIPredictor:
     return predictor
 
 
-class ScanRequest(BaseModel):
-    timeframe: str = Field(default="1h", description="الفريم الزمني (مثال: 15m, 1h, 4h)")
-    top_n: int = Field(default=25, ge=1, le=100, description="عدد أعلى العملات سيولة")
-    min_ai_confidence: float | None = Field(
-        default=None,
-        ge=0.0,
-        le=100.0,
-        description="اتركه فارغاً لاستخدام العتبة المثلى للنموذج تلقائياً",
-    )
-    notify_telegram: bool = Field(default=True, description="إرسال الفرص الجديدة لتيليجرام")
+# ==================== نماذج الطلبات (Pydantic Schemas) ====================
+
+
+class TrainRequest(BaseModel):
+    timeframe: str = "1h"
+    limit: int = 3555
 
 
 class CoinInspectRequest(BaseModel):
-    symbol: str = Field(..., description="رمز العملة مثل SOL/USDT أو SOL")
-    timeframe: str = Field(default="1h", description="الفريم الزمني (15m, 1h, 4h, 1d)")
-    min_ai_confidence: float | None = Field(default=None, ge=0.0, le=100.0)
+    symbol: str
+    timeframe: str = "1h"
+    min_ai_confidence: Optional[float] = None
 
 
-class ExecuteOrderRequest(BaseModel):
-    symbol: str = Field(..., description="زوج العملة الفوري (مثال: BTC/USDT)")
-    usdt_amount: float = Field(..., gt=10.0, description="المبلغ بالدولار التجريبي (الحد الأدنى 11$)")
-    confirmed: bool = Field(..., description="يجب أن يكون True لتأكيد تنفيذ أمر الشراء")
+class ScannerRunRequest(BaseModel):
+    timeframe: str = "1h"
+    top_n: int = 35
+    min_ai_confidence: Optional[float] = None
+    notify_telegram: bool = True
 
 
-class SellOrderRequest(BaseModel):
-    symbol: str = Field(..., description="زوج العملة الفوري (مثال: BTC/USDT)")
-    quantity: float = Field(..., gt=0.0, description="الكمية المراد بيعها")
-    confirmed: bool = Field(..., description="يجب أن يكون True لتأكيد تنفيذ أمر البيع")
+class ExecuteBuyRequest(BaseModel):
+    symbol: str
+    usdt_amount: float = Field(..., gt=0)
+    confirmed: bool = False
 
 
-class TrainModelRequest(BaseModel):
-    timeframe: str = Field(default="1m", description="مثال: 1m, 15m, 1h, 4h")
-    limit: int = Field(default=3555, ge=500, le=10000)
+class ExecuteSellRequest(BaseModel):
+    symbol: str
+    quantity: Optional[float] = None
+    confirmed: bool = False
 
 
-_training_state: dict[str, Any] = {
-    "is_training": False,
-    "timeframe": None,
-    "status": "idle",
-    "message": "",
-}
+class PositionSizeRequest(BaseModel):
+    symbol: str
+    entry_price: float = Field(..., gt=0)
+    stop_loss: float = Field(..., gt=0)
+    risk_pct: float = 1.5
+    account_balance: Optional[float] = None
 
 
-async def _run_training_task(timeframe: str, limit: int) -> None:
-    global _training_state
-    _training_state = {
-        "is_training": True,
-        "timeframe": timeframe,
-        "status": "running",
-        "message": f"جاري تدريب نموذج LightGBM على فريم {timeframe} ({limit} شمعة)...",
-    }
-    try:
-        process = await asyncio.create_subprocess_exec(
-            sys.executable,
-            "train_ai.py",
-            "--timeframe",
-            timeframe,
-            "--limit",
-            str(limit),
-            cwd=str(settings.base_dir),
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        _, stderr = await process.communicate()
-        if process.returncode == 0:
-            _PREDICTOR_CACHE.pop(timeframe, None)
-            _training_state = {
-                "is_training": False,
-                "timeframe": timeframe,
-                "status": "completed",
-                "message": f"اكتمل تدريب نموذج AI لفريم {timeframe} بنجاح وأصبح نشطاً الآن!",
-            }
-        else:
-            err_lines = stderr.decode("utf-8", errors="ignore").strip().splitlines()
-            last_err = err_lines[-1] if err_lines else "خطأ غير معروف أثناء التدريب"
-            _training_state = {
-                "is_training": False,
-                "timeframe": timeframe,
-                "status": "failed",
-                "message": f"فشل التدريب ({timeframe}): {last_err}",
-            }
-    except Exception as exc:
-        _training_state = {
-            "is_training": False,
-            "timeframe": timeframe,
-            "status": "failed",
-            "message": f"تعذر تشغيل التدريب: {exc}",
-        }
+class GuardRegisterRequest(BaseModel):
+    symbol: str
+    quantity: float = Field(..., gt=0)
+    entry_price: float = Field(..., gt=0)
+    stop_loss: float = Field(..., gt=0)
+    take_profit_1: float = Field(..., gt=0)
+    take_profit_2: Optional[float] = None
+    break_even_enabled: bool = True
+    trailing_stop_enabled: bool = True
+    trailing_stop_pct: float = 1.2
+
+
+class GuardToggleRequest(BaseModel):
+    enabled: bool
+
+
+# ==================== المسارات الأساسية والتدريب والفحص ====================
 
 
 @app.get("/health")
-async def health_check() -> dict[str, Any]:
+async def health_check() -> Dict[str, Any]:
+    _risk_manager.ensure_started()
     return {
-        "status": "online",
+        "status": "ok",
         "mode": "SPOT_ONLY",
-        "testnet_enabled": settings.binance_testnet,
-        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+        "timestamp": datetime.now().isoformat(),
     }
 
 
-@app.post("/ai/train")
-async def start_ai_training(req: TrainModelRequest) -> dict[str, Any]:
-    if _training_state.get("is_training"):
-        raise HTTPException(
-            status_code=409,
-            detail=f"يوجد تدريب قيد التنفيذ حالياً على فريم {_training_state.get('timeframe')}.",
+def _run_training_worker(timeframe: str, limit: int) -> None:
+    try:
+        _training_state.update(
+            {
+                "is_training": True,
+                "status": "running",
+                "timeframe": timeframe,
+                "message": f"جاري سحب {limit} شمعة وتدريب نموذج LightGBM لفريم {timeframe}...",
+                "started_at": datetime.now().isoformat(),
+                "finished_at": None,
+            }
+        )
+        trainer = SpotAITrainer(timeframe=timeframe)
+        trainer.train(limit=limit)
+
+        # مسح الكاش لإجبار التحميل الفوري للنموذج المحدّث
+        _PREDICTOR_CACHE.pop(timeframe, None)
+        _get_cached_predictor(timeframe)
+
+        _training_state.update(
+            {
+                "is_training": False,
+                "status": "completed",
+                "message": f"اكتمل تدريب نموذج AI لفريم {timeframe} وتم تفعيله بنجاح.",
+                "finished_at": datetime.now().isoformat(),
+            }
+        )
+    except Exception as exc:
+        logger.error(f"فشل تدريب نموذج AI لفريم {timeframe}: {exc}")
+        _training_state.update(
+            {
+                "is_training": False,
+                "status": "failed",
+                "message": f"فشل التدريب: {exc}",
+                "finished_at": datetime.now().isoformat(),
+            }
         )
 
-    tf = req.timeframe.strip().lower()
+
+@app.post("/ai/train")
+async def start_ai_training(req: TrainRequest) -> Dict[str, Any]:
+    if _training_state["is_training"]:
+        raise HTTPException(
+            status_code=409,
+            detail=f"يوجد تدريب قيد التنفيذ حالياً لفريم {_training_state['timeframe']}",
+        )
+
+    tf = req.timeframe.strip()
     if tf.endswith("s"):
         raise HTTPException(
             status_code=400,
-            detail="فريمات الثواني لا تدعم التدريب المستقل؛ اختر فريم 1m أو 15m أو 1h.",
+            detail="فريمات الثواني تستخدم نموذج 1m تلقائياً؛ اختر 1m أو 15m أو 1h للتدريب.",
         )
 
-    asyncio.create_task(_run_training_task(timeframe=tf, limit=req.limit))
-    return {"started": True, "timeframe": tf, "limit": req.limit}
+    thread = threading.Thread(
+        target=_run_training_worker,
+        args=(tf, req.limit),
+        daemon=True,
+    )
+    thread.start()
+    return {
+        "status": "started",
+        "timeframe": tf,
+        "limit": req.limit,
+    }
 
 
 @app.get("/ai/train/status")
-async def get_ai_training_status() -> dict[str, Any]:
-    return _training_state
+async def get_ai_training_status() -> Dict[str, Any]:
+    return dict(_training_state)
 
 
 @app.get("/ai/threshold/{timeframe}")
-async def get_ai_optimal_threshold(timeframe: str) -> dict[str, Any]:
-    predictor = get_cached_predictor(timeframe)
+async def get_optimal_threshold(timeframe: str) -> Dict[str, Any]:
+    predictor = _get_cached_predictor(timeframe)
+    raw_thresh = float(
+        getattr(
+            predictor,
+            "threshold",
+            getattr(predictor, "optimal_threshold", getattr(Settings, "AI_CONFIDENCE_THRESHOLD", 0.62)),
+        )
+    )
+    pct = raw_thresh * 100.0 if raw_thresh <= 1.0 else raw_thresh
     return {
-        "timeframe": predictor.timeframe,
-        "model_loaded": predictor.is_ready,
-        "optimal_threshold_pct": predictor.optimal_threshold_pct or 42.0,
+        "timeframe": timeframe,
+        "optimal_threshold_pct": round(pct, 2),
+        "model_loaded": bool(getattr(predictor, "models", None) or getattr(predictor, "model", None)),
     }
 
 
 @app.get("/ai/models")
-async def list_ai_models() -> dict[str, Any]:
-    timeframes = ["1m", "5m", "15m", "1h", "4h", "1d"]
-    models_info: list[dict[str, Any]] = []
-    for tf in timeframes:
-        pred = get_cached_predictor(tf)
-        models_info.append(
-            {
-                "timeframe": tf,
-                "model_loaded": pred.is_ready,
-                "optimal_threshold_pct": pred.optimal_threshold_pct or 42.0,
-            }
-        )
-    return {"models": models_info}
-
-
-@app.get("/signals/history")
-async def get_signals_history(limit: int = 25) -> dict[str, Any]:
-    db = SignalDatabase()
-    records = db.get_recent_signals(limit=limit)
-    return {"count": len(records), "signals": records}
-
-
-@app.get("/testnet/balance")
-async def get_testnet_balance() -> dict[str, Any]:
-    try:
-        async with SpotTestnetExecutor() as executor:
-            usdt_free = await executor.get_usdt_balance()
-            return {
-                "account_type": "SPOT_TESTNET",
-                "usdt_available": round(usdt_free, 4),
-            }
-    except Exception as exc:
-        logger.error("خطأ أثناء قراءة رصيد Testnet: %s", exc)
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@app.get("/testnet/portfolio")
-async def get_testnet_portfolio() -> dict[str, Any]:
-    try:
-        async with SpotTestnetExecutor() as executor:
-            return await executor.get_portfolio_holdings()
-    except Exception as exc:
-        logger.error("خطأ أثناء جلب بيانات المحفظة: %s", exc)
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+async def list_ai_models() -> Dict[str, Any]:
+    models_dir = Path("models")
+    items = []
+    if models_dir.exists():
+        for f in sorted(models_dir.glob("spot_lgbm_*.joblib")):
+            tf = f.stem.replace("spot_lgbm_", "")
+            items.append(
+                {
+                    "timeframe": tf,
+                    "file": f.name,
+                    "size_kb": round(f.stat().st_size / 1024.0, 1),
+                    "updated_at": datetime.fromtimestamp(f.stat().st_mtime).isoformat(),
+                }
+            )
+    return {"models": items}
 
 
 @app.post("/coin/inspect")
-async def inspect_single_coin(req: CoinInspectRequest) -> dict[str, Any]:
-    predictor = get_cached_predictor(req.timeframe)
+async def inspect_single_coin(req: CoinInspectRequest) -> Dict[str, Any]:
+    client = BinanceDataClient()
     try:
-        async with BinanceDataClient(use_auth=False) as client:
-            inspector = CoinInspector(
-                client=client,
-                predictor=predictor,
-                min_ai_confidence=req.min_ai_confidence,
-            )
-            return await inspector.inspect_coin(
-                raw_symbol=req.symbol,
-                timeframe=req.timeframe,
-            )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        predictor = _get_cached_predictor(req.timeframe)
+        min_conf = (req.min_ai_confidence / 100.0) if req.min_ai_confidence is not None else None
+        inspector = CoinInspector(
+            client=client,
+            predictor=predictor,
+            min_ai_confidence=min_conf,
+        )
+        return await inspector.inspect_coin(
+            raw_symbol=req.symbol,
+            timeframe=req.timeframe,
+            min_ai_confidence=min_conf,
+        )
     except Exception as exc:
-        logger.exception("خطأ أثناء فحص العملة %s: %s", req.symbol, exc)
-        raise HTTPException(status_code=400, detail=f"تعذر فحص العملة: {exc}") from exc
+        logger.error(f"خطأ أثناء فحص العملة {req.symbol}: {exc}")
+        raise HTTPException(status_code=400, detail=str(exc))
+    finally:
+        close_fn = getattr(client, "close", None)
+        if callable(close_fn):
+            res = close_fn()
+            if asyncio.iscoroutine(res):
+                await res
 
 
 @app.post("/scanner/run")
-async def run_market_scan(req: ScanRequest) -> dict[str, Any]:
-    db = SignalDatabase()
-    notifier = TelegramNotifier()
-    predictor = get_cached_predictor(req.timeframe)
-
-    async with BinanceDataClient(use_auth=False) as client:
+async def run_market_scanner(req: ScannerRunRequest) -> Dict[str, Any]:
+    client = BinanceDataClient()
+    try:
+        predictor = _get_cached_predictor(req.timeframe)
+        min_conf = (req.min_ai_confidence / 100.0) if req.min_ai_confidence is not None else None
         scanner = SpotMarketScanner(
             client=client,
             predictor=predictor,
-            min_ai_confidence=req.min_ai_confidence,
+            min_ai_confidence=min_conf,
         )
-        signals = await scanner.scan_market(timeframe=req.timeframe, top_n=req.top_n)
+        signals = await scanner.scan_top_coins(
+            timeframe=req.timeframe,
+            top_n=req.top_n,
+        )
 
-        formatted_signals: list[dict[str, Any]] = []
+        db = SignalDatabase()
+        notifier = TelegramNotifier() if req.notify_telegram else None
         for sig in signals:
-            is_new = False
-            if not db.is_signal_already_sent(sig):
-                is_new = db.save_signal(sig)
-                if is_new and req.notify_telegram:
-                    await notifier.send_spot_signal(sig)
+            try:
+                db.save_signal(sig)
+            except Exception:
+                pass
+            if notifier is not None:
+                try:
+                    await notifier.send_signal_alert(sig)
+                except Exception:
+                    pass
 
-            formatted_signals.append(
-                {
-                    "symbol": sig.symbol,
-                    "timeframe": sig.timeframe,
-                    "candle_time": sig.candle_time.isoformat(),
-                    "entry_price": sig.entry_price,
-                    "stop_loss": sig.stop_loss,
-                    "take_profit_1": sig.take_profit_1,
-                    "take_profit_2": sig.take_profit_2,
-                    "risk_pct": round(sig.risk_pct, 2),
-                    "reward_pct": round(sig.reward_pct, 2),
-                    "rsi_14": round(sig.rsi_14, 2),
-                    "volume_ratio": round(sig.volume_ratio, 2),
-                    "ai_confidence_pct": sig.ai_confidence_pct,
-                    "reasons": sig.reasons,
-                    "is_new": is_new,
-                }
-            )
+        default_thresh = float(
+            getattr(predictor, "threshold", getattr(Settings, "AI_CONFIDENCE_THRESHOLD", 0.62))
+        )
+        applied_pct = (
+            req.min_ai_confidence
+            if req.min_ai_confidence is not None
+            else (default_thresh * 100.0 if default_thresh <= 1.0 else default_thresh)
+        )
 
         return {
             "timeframe": req.timeframe,
-            "ai_model_loaded": predictor.is_ready,
-            "applied_threshold_pct": scanner.min_ai_confidence,
-            "signals_found": len(formatted_signals),
-            "signals": formatted_signals,
+            "count": len(signals),
+            "ai_model_loaded": bool(getattr(predictor, "models", None) or getattr(predictor, "model", None)),
+            "applied_threshold_pct": round(applied_pct, 2),
+            "signals": signals,
         }
+    except Exception as exc:
+        logger.error(f"خطأ أثناء تشغيل الماسح: {exc}")
+        raise HTTPException(status_code=400, detail=str(exc))
+    finally:
+        close_fn = getattr(client, "close", None)
+        if callable(close_fn):
+            res = close_fn()
+            if asyncio.iscoroutine(res):
+                await res
+
+
+@app.get("/signals/history")
+async def get_signals_history(limit: int = Query(default=25, ge=1, le=200)) -> Dict[str, Any]:
+    db = SignalDatabase()
+    rows = db.get_recent_signals(limit=limit)
+    return {"signals": rows}
+
+
+# ==================== مسارات المحفظة والتنفيذ الفوري (Testnet) ====================
+
+
+@app.get("/testnet/balance")
+async def get_testnet_balance() -> Dict[str, Any]:
+    executor = SpotTestnetExecutor()
+    try:
+        bal = await executor.get_usdt_balance()
+        return {"usdt_available": bal}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    finally:
+        close_fn = getattr(executor, "close", None)
+        if callable(close_fn):
+            res = close_fn()
+            if asyncio.iscoroutine(res):
+                await res
+
+
+@app.get("/testnet/portfolio")
+async def get_testnet_portfolio() -> Dict[str, Any]:
+    executor = SpotTestnetExecutor()
+    try:
+        return await executor.get_portfolio_summary()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    finally:
+        close_fn = getattr(executor, "close", None)
+        if callable(close_fn):
+            res = close_fn()
+            if asyncio.iscoroutine(res):
+                await res
 
 
 @app.get("/testnet/trades")
-async def get_testnet_trades(limit: int = 50) -> dict[str, Any]:
+async def get_testnet_trades(limit: int = Query(default=50, ge=1, le=200)) -> Dict[str, Any]:
     ledger = TradeLedger()
     return ledger.get_summary(limit=limit)
 
 
 @app.post("/testnet/execute-buy")
-async def execute_testnet_buy(req: ExecuteOrderRequest) -> dict[str, Any]:
+async def execute_testnet_buy(req: ExecuteBuyRequest) -> Dict[str, Any]:
     if not req.confirmed:
-        raise HTTPException(
-            status_code=400,
-            detail="تم رفض الطلب: يجب إرسال confirmed=true لتأكيد تنفيذ الصفقة.",
-        )
-
-    symbol = req.symbol.upper().strip()
+        raise HTTPException(status_code=400, detail="يجب تأكيد أمر الشراء قبل التنفيذ.")
+    executor = SpotTestnetExecutor()
     try:
-        async with SpotTestnetExecutor() as executor:
-            available = await executor.get_usdt_balance()
-            if available < req.usdt_amount:
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"الرصيد غير كافٍ (المتاح: {available:.2f} USDT).",
-                )
-
-            result = await executor.execute_market_buy(
-                symbol=symbol,
-                usdt_amount=req.usdt_amount,
-                confirmed=req.confirmed,
-            )
-            TradeLedger().record_buy(
-                order_id=str(result["order_id"]),
-                symbol=symbol,
-                quantity=float(result["filled_qty"]),
-                price=float(result["avg_price"]),
-                spent_usdt=float(result["cost_usdt"]),
-            )
-            return result
-    except HTTPException:
-        raise
+        return await executor.execute_market_buy(
+            symbol=req.symbol,
+            usdt_amount=req.usdt_amount,
+            confirmed=True,
+        )
     except Exception as exc:
-        logger.exception("خطأ أثناء تنفيذ أمر الشراء عبر API: %s", exc)
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        raise HTTPException(status_code=400, detail=str(exc))
+    finally:
+        close_fn = getattr(executor, "close", None)
+        if callable(close_fn):
+            res = close_fn()
+            if asyncio.iscoroutine(res):
+                await res
 
 
 @app.post("/testnet/execute-sell")
-async def execute_testnet_sell(req: SellOrderRequest) -> dict[str, Any]:
+async def execute_testnet_sell(req: ExecuteSellRequest) -> Dict[str, Any]:
     if not req.confirmed:
-        raise HTTPException(
-            status_code=400,
-            detail="تم رفض الطلب: يجب إرسال confirmed=true لتأكيد تنفيذ أمر البيع.",
-        )
-
-    symbol = req.symbol.upper().strip()
+        raise HTTPException(status_code=400, detail="يجب تأكيد أمر البيع قبل التنفيذ.")
+    executor = SpotTestnetExecutor()
     try:
-        async with SpotTestnetExecutor() as executor:
-            result = await executor.execute_market_sell(
-                symbol=symbol,
-                quantity=req.quantity,
-                confirmed=req.confirmed,
-            )
-            pnl_info = TradeLedger().record_sell(
-                order_id=str(result["order_id"]),
-                symbol=symbol,
-                quantity=float(result["filled_qty"]),
-                price=float(result["avg_price"]),
-                received_usdt=float(result["received_usdt"]),
-            )
-            result.update(pnl_info)
-            return result
-    except HTTPException:
-        raise
+        return await executor.execute_market_sell(
+            symbol=req.symbol,
+            quantity=req.quantity,
+            confirmed=True,
+        )
     except Exception as exc:
-        logger.exception("خطأ أثناء تنفيذ أمر البيع عبر API: %s", exc)
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        raise HTTPException(status_code=400, detail=str(exc))
+    finally:
+        close_fn = getattr(executor, "close", None)
+        if callable(close_fn):
+            res = close_fn()
+            if asyncio.iscoroutine(res):
+                await res
+
+
+# ==================== مسارات المرحلة الثالثة: إدارة المخاطر ومراقب الصفقات ====================
+
+
+@app.post("/risk/position-size")
+async def compute_position_size(req: PositionSizeRequest) -> Dict[str, Any]:
+    balance = req.account_balance
+    if balance is None:
+        executor = SpotTestnetExecutor()
+        try:
+            balance = float(await executor.get_usdt_balance())
+        except Exception:
+            balance = 1000.0
+        finally:
+            close_fn = getattr(executor, "close", None)
+            if callable(close_fn):
+                res = close_fn()
+                if asyncio.iscoroutine(res):
+                    await res
+
+    try:
+        return _risk_manager.calculate_position_size(
+            symbol=req.symbol,
+            entry_price=req.entry_price,
+            stop_loss=req.stop_loss,
+            account_balance_usdt=balance,
+            risk_pct=req.risk_pct,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.get("/risk/guard/status")
+async def get_position_guard_status() -> Dict[str, Any]:
+    _risk_manager.ensure_started()
+    return _risk_manager.get_status()
+
+
+@app.post("/risk/guard/register")
+async def register_guarded_position(req: GuardRegisterRequest) -> Dict[str, Any]:
+    _risk_manager.ensure_started()
+    try:
+        record = _risk_manager.register_position(
+            symbol=req.symbol,
+            quantity=req.quantity,
+            entry_price=req.entry_price,
+            stop_loss=req.stop_loss,
+            take_profit_1=req.take_profit_1,
+            take_profit_2=req.take_profit_2,
+            break_even_enabled=req.break_even_enabled,
+            trailing_stop_enabled=req.trailing_stop_enabled,
+            trailing_stop_pct=req.trailing_stop_pct,
+        )
+        return {"status": "registered", "position": record}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.delete("/risk/guard/{symbol:path}")
+async def remove_guarded_position(symbol: str) -> Dict[str, Any]:
+    removed = _risk_manager.remove_position(symbol)
+    return {"status": "removed" if removed else "not_found", "symbol": symbol}
+
+
+@app.post("/risk/guard/toggle")
+async def toggle_position_guard(req: GuardToggleRequest) -> Dict[str, Any]:
+    _risk_manager.ensure_started()
+    enabled = _risk_manager.set_guard_enabled(req.enabled)
+    return {"guard_enabled": enabled}
