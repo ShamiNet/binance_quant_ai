@@ -6,7 +6,7 @@ import pandas as pd
 class QuantExpertFilters:
     """
     فلاتر الخبراء الكمية:
-    - المرحلة 1: Anti-Top Protection, RSI Bearish Divergence, Market Regime
+    - المرحلة 1: Anti-Top Protection, Bottom Detection, RSI Divergence, Market Regime
     - المرحلة 2: Multi-Timeframe (MTF) Consensus & Order Book / Volume Delta Analysis
     """
 
@@ -55,7 +55,6 @@ class QuantExpertFilters:
         rsi_1 = rsi[first_high_idx]
         rsi_2 = rsi[second_high_idx]
 
-        # قمة سعرية أعلى أو مساوية مع قمة RSI أقل بوضوح وتشبع نسبي
         if (
             second_high_idx >= len(sub) - 6
             and price_2 >= price_1 * 1.001
@@ -74,6 +73,124 @@ class QuantExpertFilters:
             )
 
         return False, ""
+
+    def detect_bullish_divergence(
+        self,
+        df: pd.DataFrame,
+        lookback: int = 24,
+    ) -> Tuple[bool, str]:
+        """كشف الانحراف الإيجابي (Bullish Divergence) بين قيعان السعر وقيعان RSI 14."""
+        if df is None or len(df) < max(lookback, 20):
+            return False, ""
+
+        sub = df.tail(lookback).copy()
+        closes = sub["close"].astype(float).values
+        lows = sub["low"].astype(float).values
+        rsi = (
+            sub["rsi"].astype(float).values
+            if "rsi" in sub.columns
+            else self._compute_rsi(sub["close"].astype(float), 14).values
+        )
+
+        mid = len(sub) // 2
+        if mid < 5:
+            return False, ""
+
+        first_low_idx = int(np.argmin(lows[:mid]))
+        second_low_idx = int(np.argmin(lows[mid:])) + mid
+
+        price_1 = lows[first_low_idx]
+        price_2 = lows[second_low_idx]
+        rsi_1 = rsi[first_low_idx]
+        rsi_2 = rsi[second_low_idx]
+
+        if (
+            second_low_idx >= len(sub) - 6
+            and price_2 <= price_1 * 0.999
+            and rsi_2 > rsi_1 + 3.5
+            and rsi_1 <= 42.0
+        ):
+            return (
+                True,
+                f"انحراف إيجابي RSI Bullish Divergence (قاع سعري أدنى مقابل صعود RSI من {rsi_1:.1f} إلى {rsi_2:.1f})",
+            )
+
+        if closes[-1] < closes[first_low_idx] and rsi[-1] > rsi_1 + 5.0 and rsi_1 <= 38.0:
+            return (
+                True,
+                f"انحراف إيجابي لحظي على الإغلاق (RSI {rsi[-1]:.1f} > {rsi_1:.1f})",
+            )
+
+        return False, ""
+
+    def evaluate_bottom_zone(
+        self,
+        df: pd.DataFrame,
+        idx: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """
+        رصد مناطق القيعان السعرية والدعوم المحتملة للارتداد:
+        1. التواجد في أدنى 12% من نطاق 24 شمعة مع تشبع بيعي RSI <= 36 أو شمعة ارتداد صاعدة.
+        2. وجود انحراف إيجابي RSI Bullish Divergence.
+        3. هبوط حاد ممتد أسفل EMA 20 بأكثر من 2.0 * ATR مع بداية تماسك.
+        """
+        if df is None or len(df) < 25:
+            return {"is_bottom": False, "reasons": []}
+
+        end_idx = len(df) - 1 if idx is None else min(max(idx, 24), len(df) - 1)
+        window = df.iloc[: end_idx + 1]
+        reasons: List[str] = []
+
+        last_24 = window.tail(24)
+        range_high = float(last_24["high"].astype(float).max())
+        range_low = float(last_24["low"].astype(float).min())
+        current_close = float(window["close"].iloc[-1])
+        current_open = float(window["open"].iloc[-1])
+        current_low = float(window["low"].iloc[-1])
+
+        close_s = window["close"].astype(float)
+        high_s = window["high"].astype(float)
+        low_s = window["low"].astype(float)
+
+        rsi_now = (
+            float(window["rsi"].iloc[-1])
+            if "rsi" in window.columns
+            else float(self._compute_rsi(close_s, 14).iloc[-1])
+        )
+        ema20 = float(self._compute_ema(close_s, 20).iloc[-1])
+
+        span = range_high - range_low
+        if span > 0:
+            pos_in_range = (current_close - range_low) / span
+            if pos_in_range <= 0.12 and (rsi_now <= 36.0 or current_close > current_open):
+                reasons.append(
+                    f"السعر في منطقة دعم القاع ({pos_in_range * 100:.1f}% من نطاق 24 شمعة | RSI {rsi_now:.1f})"
+                )
+
+        tr = pd.concat(
+            [
+                high_s - low_s,
+                (high_s - close_s.shift(1)).abs(),
+                (low_s - close_s.shift(1)).abs(),
+            ],
+            axis=1,
+        ).max(axis=1)
+        atr = float(tr.rolling(14).mean().iloc[-1])
+        if not np.isnan(atr) and atr > 0:
+            drop_mult = (ema20 - current_low) / atr
+            if drop_mult > 2.0 and current_close >= current_open and rsi_now <= 38.0:
+                reasons.append(
+                    f"تشبع بيعي وامتداد هابط أسفل EMA20 ({drop_mult:.2f}x ATR) مع بداية ارتداد"
+                )
+
+        has_bull_div, bull_div_reason = self.detect_bullish_divergence(window, lookback=24)
+        if has_bull_div:
+            reasons.append(bull_div_reason)
+
+        return {
+            "is_bottom": len(reasons) > 0,
+            "reasons": reasons,
+        }
 
     def classify_market_regime(self, df: pd.DataFrame) -> Dict[str, Any]:
         """تصنيف بيئة السوق الحالية إلى TRENDING أو TRANSITIONAL أو RANGING."""
@@ -108,7 +225,6 @@ class QuantExpertFilters:
         ema_spread_pct = abs(last_ema20 - last_ema50) / max(last_close, 1e-9) * 100.0
         atr_pct = (float(atr) / max(last_close, 1e-9) * 100.0) if not np.isnan(atr) else 0.0
 
-        # قياس استمرارية الاتجاه
         slope_20 = (last_ema20 - float(ema20.iloc[-6])) / max(last_close, 1e-9) * 100.0
         direction = "BULLISH" if last_ema20 > last_ema50 else "BEARISH"
 
@@ -152,13 +268,11 @@ class QuantExpertFilters:
         window = df.iloc[: end_idx + 1]
         reasons: List[str] = []
 
-        # 1. حظر الدخول بعد تحقق TP في آخر 3 شموع
         if recent_signals:
             last_three = recent_signals[-3:]
             if any(sig == "SELL_TP" for sig in last_three):
                 reasons.append("تحقق هدف جني الأرباح (TP) خلال آخر 3 شموع")
 
-        # 2. أعلى 12% من نطاق 24 شمعة
         last_24 = window.tail(24)
         range_high = float(last_24["high"].astype(float).max())
         range_low = float(last_24["low"].astype(float).min())
@@ -171,7 +285,6 @@ class QuantExpertFilters:
                     f"السعر داخل منطقة مقاومة القمة ({pos_in_range * 100:.1f}% من نطاق 24 شمعة)"
                 )
 
-        # 3. التمدد السعري المفرط (> 2.1 * ATR فوق EMA 20)
         close_s = window["close"].astype(float)
         high_s = window["high"].astype(float)
         low_s = window["low"].astype(float)
@@ -193,7 +306,6 @@ class QuantExpertFilters:
                     f"تمدد سعري مفرط فوق EMA20 ({extension_mult:.2f}x ATR > 2.1x)"
                 )
 
-        # 4. الانحراف السلبي RSI Bearish Divergence
         has_div, div_reason = self.detect_bearish_divergence(window, lookback=24)
         if has_div:
             reasons.append(div_reason)
@@ -207,10 +319,7 @@ class QuantExpertFilters:
         self,
         mtf_frames: Dict[str, pd.DataFrame],
     ) -> Dict[str, Any]:
-        """
-        المرحلة 2 (أ): حساب إجماع الفريمات المتعددة (1m, 15m, 1h, 4h).
-        يقيس توافق الاتجاه والزخم عبر الأطر الزمنية الأربعة لإعطاء نسبة تأكيد شاملة.
-        """
+        """حساب إجماع الفريمات المتعددة (1m, 15m, 1h, 4h)."""
         target_tfs = ["1m", "15m", "1h", "4h"]
         weights = {"1m": 0.15, "15m": 0.25, "1h": 0.30, "4h": 0.30}
 
@@ -319,9 +428,7 @@ class QuantExpertFilters:
         df: pd.DataFrame,
         levels: int = 20,
     ) -> Dict[str, Any]:
-        """
-        المرحلة 2 (ب): تحليل عمق دفتر الأوامر (Bid vs Ask) وصافي دلتا حجم التداول (Volume Delta).
-        """
+        """تحليل عمق دفتر الأوامر (Bid vs Ask) وصافي دلتا حجم التداول (Volume Delta)."""
         bid_usdt = 0.0
         ask_usdt = 0.0
         best_bid = 0.0
@@ -372,7 +479,6 @@ class QuantExpertFilters:
             else 0.0
         )
 
-        # حساب Volume Delta لآخر 15 شمعة لتقدير تدفق السيولة الشرائية مقابل البيعية
         net_delta_usdt = 0.0
         volume_delta_pct = 0.0
         last_candle_delta_usdt = 0.0

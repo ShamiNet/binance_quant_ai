@@ -41,7 +41,7 @@ class CoinInspector:
     """
     الفاحص التفصيلي للعملة الواحدة:
     - يدعم الفريمات القياسية (1m, 5m, 15m, 1h, 4h, 1d) وفريمات الثواني (1s, 5s, 15s, 30s)
-    - يدمج تنبؤات LightGBM مع فلاتر الخبراء الكمية (المرحلة 1 + المرحلة 2)
+    - يدمج تنبؤات LightGBM مع فلاتر الخبراء الكمية (حماية القمم + كشف القيعان + MTF + Order Flow)
     """
 
     SECOND_TIMEFRAMES = {"1s": "1s", "5s": "5s", "15s": "15s", "30s": "30s"}
@@ -68,7 +68,6 @@ class CoinInspector:
         return SpotAIPredictor(timeframe=model_tf)
 
     def _iter_client_targets(self) -> List[Any]:
-        """جمع كائن العميل وأي كائنات فرعية بداخله (مثل exchange أو _exchange)."""
         targets: List[Any] = []
         if self.client is None:
             return targets
@@ -89,7 +88,6 @@ class CoinInspector:
         limit: int = 160,
         since: Optional[int] = None,
     ) -> Any:
-        """جلب بيانات الشموع عبر العميل المتاح أو عبر CCXT مباشرة كمسار مضمون."""
         candidate_methods = [
             "fetch_ohlcv",
             "fetch_ohlcv_df",
@@ -135,7 +133,6 @@ class CoinInspector:
                 except Exception:
                     continue
 
-        # مسار احتياطي مباشر ومستقل عبر CCXT لضمان عدم التوقف أبداً
         temp_exchange = ccxt_async.binance({"enableRateLimit": True})
         try:
             return await temp_exchange.fetch_ohlcv(
@@ -146,7 +143,6 @@ class CoinInspector:
 
     @staticmethod
     def _to_ohlcv_df(raw: Any) -> pd.DataFrame:
-        """تحويل المخرجات سواء كانت DataFrame أو قائمة شموع CCXT إلى DataFrame موحد."""
         if isinstance(raw, pd.DataFrame):
             df = raw.copy()
             if "timestamp" not in df.columns:
@@ -164,7 +160,6 @@ class CoinInspector:
         return pd.DataFrame(rows, columns=cols)
 
     async def _fetch_ohlcv_df(self, symbol: str, timeframe: str, limit: int = 160) -> pd.DataFrame:
-        """جلب بيانات الشموع مع معالجة فريمات الثواني عبر تجميع دفعتين من 1s."""
         if timeframe in self.SECOND_TIMEFRAMES:
             raw_1_obj = await self._raw_fetch_ohlcv(symbol=symbol, timeframe="1s", limit=1000)
             df_1 = self._to_ohlcv_df(raw_1_obj)
@@ -223,7 +218,6 @@ class CoinInspector:
         current_tf: str,
         current_df: pd.DataFrame,
     ) -> Dict[str, pd.DataFrame]:
-        """جلب بيانات الفريمات الأربعة (1m, 15m, 1h, 4h) مع كاش ذكي لمدة 8 ثوانٍ."""
         now = time.time()
         cached = self._mtf_cache.get(symbol)
         if cached and (now - cached[0]) < self._mtf_cache_ttl:
@@ -249,7 +243,6 @@ class CoinInspector:
         return frames
 
     async def _fetch_order_book_safe(self, symbol: str, limit: int = 25) -> Optional[Dict[str, Any]]:
-        """جلب سجل الطلبات اللحظي من باينانس بأمان."""
         for target in self._iter_client_targets():
             for method_name in ("fetch_order_book", "get_order_book"):
                 fn = getattr(target, method_name, None)
@@ -322,7 +315,6 @@ class CoinInspector:
         return extractor(df)
 
     async def _compute_ai_probs(self, df: pd.DataFrame, symbol: str, timeframe: str) -> List[float]:
-        """حساب احتمالية الصعود AI لكل شمعة."""
         predictor = self._get_predictor(timeframe)
         n = len(df)
         probs = [0.5] * n
@@ -367,7 +359,6 @@ class CoinInspector:
             except Exception as exc:
                 logger.warning(f"استخدام التقييم الهجين بسبب تعذر التنبؤ الدفعي: {exc}")
 
-        # تقييم كمي احتياطي إذا لم يتوفر نموذج مدرب لهذا الفريم
         for i in range(n):
             c = float(df["close"].iloc[i])
             e20 = float(df["ema20"].iloc[i])
@@ -422,7 +413,6 @@ class CoinInspector:
         if threshold > 1.0:
             threshold = threshold / 100.0
 
-        # محاكاة الإشارات والاختبار التاريخي السريع مع تطبيق فلاتر الخبراء
         signals: List[str] = ["HOLD"] * len(df)
         in_position = False
         entry_price = 0.0
@@ -430,6 +420,7 @@ class CoinInspector:
         tp1_price = 0.0
         trades_pnl: List[float] = []
         filtered_count = 0
+        bottoms_count = 0
 
         for i in range(25, len(df)):
             c = float(df["close"].iloc[i])
@@ -472,16 +463,29 @@ class CoinInspector:
                         sl_price = c - (1.8 * atr)
                         tp1_price = c + (2.4 * atr)
 
+            # وسم شموع القيعان الارتدادية (BOTTOM) إذا لم تُوسم بإشارة شراء/بيع/قمة
+            if signals[i] == "HOLD":
+                recent_window = signals[max(0, i - 2) : i]
+                if "BOTTOM" not in recent_window:
+                    bottom_eval = self.filters.evaluate_bottom_zone(df=df, idx=i)
+                    if bottom_eval["is_bottom"]:
+                        signals[i] = "BOTTOM"
+                        bottoms_count += 1
+
         df["signal"] = signals
 
-        # فلاتر الخبراء للشمعة الحالية (المرحلة 1 + المرحلة 2)
         regime_info = self.filters.classify_market_regime(df)
         anti_top_now = self.filters.evaluate_anti_top(
             df=df,
             idx=len(df) - 1,
             recent_signals=signals[-4:-1],
         )
+        bottom_now = self.filters.evaluate_bottom_zone(
+            df=df,
+            idx=len(df) - 1,
+        )
         has_div, div_reason = self.filters.detect_bearish_divergence(df, lookback=24)
+        has_bull_div, bull_div_reason = self.filters.detect_bullish_divergence(df, lookback=24)
 
         mtf_frames = await self._fetch_mtf_frames(symbol=symbol, current_tf=timeframe, current_df=df)
         mtf_consensus = self.filters.evaluate_mtf_consensus(mtf_frames)
@@ -495,9 +499,8 @@ class CoinInspector:
         last_prob = float(last["ai_prob"])
         last_sig = str(last["signal"])
 
-        # توصية القرار النهائي بعد دمج المرحلة 1 و 2
         final_signal = last_sig
-        if final_signal == "HOLD" and last_prob >= threshold and not anti_top_now["blocked"]:
+        if final_signal in {"HOLD", "BOTTOM"} and last_prob >= threshold and not anti_top_now["blocked"]:
             final_signal = "BUY"
 
         if final_signal == "BUY" and mtf_consensus["mtf_consensus_pct"] < 35.0:
@@ -507,12 +510,14 @@ class CoinInspector:
             )
             final_signal = "FILTERED"
 
+        if final_signal == "HOLD" and bottom_now["is_bottom"]:
+            final_signal = "BOTTOM"
+
         calc_entry = entry_price if in_position else last_close
         calc_sl = sl_price if in_position else round(last_close - 1.8 * last_atr, 8)
         calc_tp1 = tp1_price if in_position else round(last_close + 2.4 * last_atr, 8)
         calc_tp2 = round(last_close + 3.8 * last_atr, 8)
 
-        # تجهيز آخر 90 شمعة للشارت
         time_fmt = "%H:%M:%S" if timeframe in self.SECOND_TIMEFRAMES else "%m-%d %H:%M"
         chart_df = df.tail(90)
         candles: List[Dict[str, Any]] = []
@@ -544,8 +549,13 @@ class CoinInspector:
         expert_filters: Dict[str, Any] = {
             "anti_top_blocked": bool(anti_top_now["blocked"]),
             "anti_top_reasons": anti_top_now["reasons"],
+            "bottom_detected": bool(bottom_now["is_bottom"]),
+            "bottom_reasons": bottom_now["reasons"],
+            "bottoms_count": bottoms_count,
             "bearish_divergence": has_div,
             "bearish_divergence_reason": div_reason,
+            "bullish_divergence": has_bull_div,
+            "bullish_divergence_reason": bull_div_reason,
             "market_regime": regime_info["regime"],
             "market_regime_ar": regime_info["label_ar"],
             "trend_direction": regime_info["trend_direction"],
@@ -597,7 +607,6 @@ class CoinInspector:
         min_ai_confidence: Optional[float] = None,
         **kwargs: Any,
     ) -> Dict[str, Any]:
-        """واجهة غير متزامنة متوافقة مع جميع معاملات api/server.py."""
         target_symbol = raw_symbol or symbol or "SOL/USDT"
         return await self.inspect(
             symbol=target_symbol,
