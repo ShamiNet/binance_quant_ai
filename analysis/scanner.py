@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
+from typing import Any
 
+import ccxt.async_support as ccxt_async
 import pandas as pd
 
 from ai.predictor import SpotAIPredictor
 from analysis.indicators import add_technical_indicators
+from analysis.quant_filters import QuantExpertFilters
 from core.logger import get_logger
 from data.binance_client import BinanceDataClient
 
@@ -32,7 +35,7 @@ class SpotSignal:
 
 
 class SpotMarketScanner:
-    """ماسح سوق بايننس الفوري (Spot) المدعوم بالتحليل الفني والذكاء الاصطناعي."""
+    """ماسح سوق بايننس الفوري (Spot) المدعوم بالتحليل الفني والذكاء الاصطناعي وفلاتر الخبراء."""
 
     def __init__(
         self,
@@ -42,12 +45,17 @@ class SpotMarketScanner:
     ) -> None:
         self.client = client
         self.predictor = predictor
+        self.expert_filters = QuantExpertFilters()
         if min_ai_confidence is not None:
             self.min_ai_confidence = float(min_ai_confidence)
-        elif predictor is not None and predictor.optimal_threshold_pct is not None:
+        elif predictor is not None and getattr(predictor, "optimal_threshold_pct", None) is not None:
             self.min_ai_confidence = float(predictor.optimal_threshold_pct)
         else:
             self.min_ai_confidence = 42.0
+
+        # توحيد المقياس إلى نسبة مئوية (0 - 100) إذا مُرِّر ككسر عشري
+        if 0.0 < self.min_ai_confidence <= 1.0:
+            self.min_ai_confidence *= 100.0
 
     def evaluate_dataframe(
         self,
@@ -56,6 +64,9 @@ class SpotMarketScanner:
         df: pd.DataFrame,
         btc_df: pd.DataFrame | None = None,
     ) -> SpotSignal | None:
+        if df is None or len(df) < 55:
+            return None
+
         enriched = add_technical_indicators(df)
 
         closed = enriched.iloc[-2]
@@ -96,6 +107,23 @@ class SpotMarketScanner:
             return None
         reasons.append(f"تدفق سيولة أعلى من المتوسط ({vol_ratio:.2f}x)")
 
+        # فلتر الخبراء (المرحلة 1): حظر الدخول عند القمم والانحراف السلبي على الشمعة المغلقة
+        closed_window = enriched.iloc[:-1].copy()
+        if "rsi" not in closed_window.columns and "rsi_14" in closed_window.columns:
+            closed_window["rsi"] = closed_window["rsi_14"]
+
+        anti_top = self.expert_filters.evaluate_anti_top(df=closed_window)
+        if anti_top["blocked"]:
+            logger.info(
+                "تم استبعاد %s بواسطة فلتر حماية القمم (Anti-Top): %s",
+                symbol,
+                " | ".join(anti_top["reasons"]),
+            )
+            return None
+
+        regime_info = self.expert_filters.classify_market_regime(closed_window)
+        reasons.append(f"بيئة السوق: {regime_info['label_ar']}")
+
         ai_score: float | None = None
         if self.predictor is not None and self.predictor.is_ready:
             ai_score = self.predictor.predict_probability(df, btc_df=btc_df)
@@ -117,10 +145,16 @@ class SpotMarketScanner:
         risk_pct = ((close_price - stop_loss) / close_price) * 100.0
         reward_pct = ((take_profit_1 - close_price) / close_price) * 100.0
 
+        candle_dt = (
+            closed.name.to_pydatetime()
+            if hasattr(closed.name, "to_pydatetime")
+            else datetime.now()
+        )
+
         return SpotSignal(
             symbol=symbol,
             timeframe=timeframe,
-            candle_time=closed.name.to_pydatetime(),
+            candle_time=candle_dt,
             entry_price=close_price,
             stop_loss=stop_loss,
             take_profit_1=take_profit_1,
@@ -132,6 +166,36 @@ class SpotMarketScanner:
             ai_confidence_pct=ai_score,
             reasons=reasons,
         )
+
+    async def _verify_order_book_liquidity(
+        self,
+        exchange: Any,
+        signal: SpotSignal,
+        df: pd.DataFrame,
+    ) -> SpotSignal | None:
+        """التحقق من عمق سجل الطلبات (Order Book) للعملات المرشحة واستبعاد الضغط البيعي الحاد."""
+        try:
+            order_book = await exchange.fetch_order_book(signal.symbol, limit=20)
+            flow = self.expert_filters.analyze_order_book_and_delta(
+                order_book=order_book,
+                df=df,
+                levels=20,
+            )
+            if flow["flow_bias"] == "STRONG_SELL_FLOW" or flow["imbalance_pct"] <= -18.0:
+                logger.info(
+                    "تم استبعاد %s بسبب ضغط بيعي كثيف في دفتر الأوامر (Imbalance: %.1f%%)",
+                    signal.symbol,
+                    flow["imbalance_pct"],
+                )
+                return None
+
+            updated_reasons = list(signal.reasons) + [
+                f"سيولة دفتر الأوامر: {flow['flow_label_ar']} (Bid/Ask: {flow['bid_ask_ratio']}x)"
+            ]
+            return replace(signal, reasons=updated_reasons)
+        except Exception as exc:
+            logger.debug("تخطي فحص دفتر الأوامر لـ %s: %s", signal.symbol, exc)
+            return signal
 
     async def scan_market(
         self,
@@ -156,32 +220,55 @@ class SpotMarketScanner:
             logger.warning("تعذر جلب السياق المرجعي للبيتكوين: %s", exc)
 
         signals: list[SpotSignal] = []
-        for coin in liquid_coins:
-            symbol = coin["symbol"]
-            try:
-                df = (
-                    btc_df
-                    if (symbol == "BTC/USDT" and btc_df is not None)
-                    else await self.client.fetch_historical_ohlcv(
+        ob_exchange = ccxt_async.binance({"enableRateLimit": True})
+        try:
+            for coin in liquid_coins:
+                symbol = coin["symbol"]
+                try:
+                    df = (
+                        btc_df
+                        if (symbol == "BTC/USDT" and btc_df is not None)
+                        else await self.client.fetch_historical_ohlcv(
+                            symbol=symbol,
+                            timeframe=timeframe,
+                            limit=250,
+                        )
+                    )
+                    signal = self.evaluate_dataframe(
                         symbol=symbol,
                         timeframe=timeframe,
-                        limit=250,
+                        df=df,
+                        btc_df=btc_df,
                     )
-                )
-                signal = self.evaluate_dataframe(
-                    symbol=symbol,
-                    timeframe=timeframe,
-                    df=df,
-                    btc_df=btc_df,
-                )
-                if signal is not None:
-                    signals.append(signal)
-                await asyncio.sleep(0.15)
-            except Exception as exc:
-                logger.warning("تعذر فحص العملة %s: %s", symbol, exc)
+                    if signal is not None:
+                        verified_signal = await self._verify_order_book_liquidity(
+                            exchange=ob_exchange,
+                            signal=signal,
+                            df=df,
+                        )
+                        if verified_signal is not None:
+                            signals.append(verified_signal)
+                    await asyncio.sleep(0.15)
+                except Exception as exc:
+                    logger.warning("تعذر فحص العملة %s: %s", symbol, exc)
+        finally:
+            await ob_exchange.close()
 
         signals.sort(
             key=lambda s: (s.ai_confidence_pct or 0.0, s.volume_ratio),
             reverse=True,
         )
         return signals
+
+    async def scan_top_coins(
+        self,
+        timeframe: str,
+        top_n: int = 25,
+        min_quote_volume: float = 15_000_000.0,
+    ) -> list[SpotSignal]:
+        """اسم بديل متوافق مع مسار /scanner/run في الخادم."""
+        return await self.scan_market(
+            timeframe=timeframe,
+            top_n=top_n,
+            min_quote_volume=min_quote_volume,
+        )

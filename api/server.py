@@ -1,5 +1,6 @@
 import asyncio
 from datetime import datetime
+import inspect
 from pathlib import Path
 import threading
 from typing import Any, Dict, Optional
@@ -9,7 +10,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 from ai.predictor import SpotAIPredictor
-from ai.trainer import SpotAITrainer
+import ai.trainer as ai_trainer_module
 from analysis.coin_inspector import CoinInspector
 from analysis.scanner import SpotMarketScanner
 from config.settings import Settings
@@ -36,10 +37,8 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# كاش النماذج مع مراقبة زمن التعديل st_mtime لإعادة التحميل التلقائي بعد التدريب
 _PREDICTOR_CACHE: Dict[str, tuple[float, SpotAIPredictor]] = {}
 
-# حالة التدريب غير المتزامن
 _training_state: Dict[str, Any] = {
     "is_training": False,
     "status": "idle",
@@ -49,7 +48,6 @@ _training_state: Dict[str, Any] = {
     "finished_at": None,
 }
 
-# مدير المخاطر ومراقب الصفقات في الخلفية (المرحلة الثالثة)
 _risk_manager = AdvancedRiskManager()
 
 
@@ -70,9 +68,6 @@ def _get_cached_predictor(timeframe: str) -> SpotAIPredictor:
     predictor = SpotAIPredictor(timeframe=tf)
     _PREDICTOR_CACHE[tf] = (mtime, predictor)
     return predictor
-
-
-# ==================== نماذج الطلبات (Pydantic Schemas) ====================
 
 
 class TrainRequest(BaseModel):
@@ -129,9 +124,6 @@ class GuardToggleRequest(BaseModel):
     enabled: bool
 
 
-# ==================== المسارات الأساسية والتدريب والفحص ====================
-
-
 @app.get("/health")
 async def health_check() -> Dict[str, Any]:
     _risk_manager.ensure_started()
@@ -140,6 +132,46 @@ async def health_check() -> Dict[str, Any]:
         "mode": "SPOT_ONLY",
         "timestamp": datetime.now().isoformat(),
     }
+
+
+def _invoke_trainer_safely(timeframe: str, limit: int) -> None:
+    trainer_cls = getattr(
+        ai_trainer_module,
+        "SpotAIModelTrainer",
+        getattr(ai_trainer_module, "SpotAITrainer", None),
+    )
+    if trainer_cls is None:
+        raise RuntimeError("لم يتم العثور على كلاس التدريب SpotAIModelTrainer في ai/trainer.py")
+
+    init_sig = inspect.signature(trainer_cls.__init__)
+    init_kwargs: Dict[str, Any] = {}
+    if "timeframe" in init_sig.parameters:
+        init_kwargs["timeframe"] = timeframe
+    if "limit" in init_sig.parameters:
+        init_kwargs["limit"] = limit
+
+    trainer = trainer_cls(**init_kwargs)
+
+    train_fn = None
+    for method_name in ("train", "train_model", "run", "fit"):
+        candidate = getattr(trainer, method_name, None)
+        if callable(candidate):
+            train_fn = candidate
+            break
+
+    if train_fn is None:
+        raise RuntimeError("لم يتم العثور على دالة التدريب داخل SpotAIModelTrainer")
+
+    fn_sig = inspect.signature(train_fn)
+    call_kwargs: Dict[str, Any] = {}
+    if "timeframe" in fn_sig.parameters:
+        call_kwargs["timeframe"] = timeframe
+    if "limit" in fn_sig.parameters:
+        call_kwargs["limit"] = limit
+
+    result = train_fn(**call_kwargs)
+    if inspect.isawaitable(result):
+        asyncio.run(result)
 
 
 def _run_training_worker(timeframe: str, limit: int) -> None:
@@ -154,10 +186,8 @@ def _run_training_worker(timeframe: str, limit: int) -> None:
                 "finished_at": None,
             }
         )
-        trainer = SpotAITrainer(timeframe=timeframe)
-        trainer.train(limit=limit)
+        _invoke_trainer_safely(timeframe=timeframe, limit=limit)
 
-        # مسح الكاش لإجبار التحميل الفوري للنموذج المحدّث
         _PREDICTOR_CACHE.pop(timeframe, None)
         _get_cached_predictor(timeframe)
 
@@ -352,26 +382,18 @@ async def get_testnet_balance() -> Dict[str, Any]:
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     finally:
-        close_fn = getattr(executor, "close", None)
-        if callable(close_fn):
-            res = close_fn()
-            if asyncio.iscoroutine(res):
-                await res
+        await executor.close()
 
 
 @app.get("/testnet/portfolio")
 async def get_testnet_portfolio() -> Dict[str, Any]:
     executor = SpotTestnetExecutor()
     try:
-        return await executor.get_portfolio_summary()
+        return await executor.get_portfolio_holdings()
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     finally:
-        close_fn = getattr(executor, "close", None)
-        if callable(close_fn):
-            res = close_fn()
-            if asyncio.iscoroutine(res):
-                await res
+        await executor.close()
 
 
 @app.get("/testnet/trades")
@@ -386,19 +408,29 @@ async def execute_testnet_buy(req: ExecuteBuyRequest) -> Dict[str, Any]:
         raise HTTPException(status_code=400, detail="يجب تأكيد أمر الشراء قبل التنفيذ.")
     executor = SpotTestnetExecutor()
     try:
-        return await executor.execute_market_buy(
+        result = await executor.execute_market_buy(
             symbol=req.symbol,
             usdt_amount=req.usdt_amount,
             confirmed=True,
         )
+        try:
+            ledger = TradeLedger()
+            if hasattr(ledger, "record_trade"):
+                ledger.record_trade(
+                    order_id=str(result.get("order_id", "N/A")),
+                    symbol=req.symbol,
+                    side="BUY",
+                    quantity=float(result.get("filled_qty", 0.0)),
+                    price=float(result.get("avg_price", 0.0)),
+                    usdt_amount=float(result.get("cost_usdt", req.usdt_amount)),
+                )
+        except Exception as log_exc:
+            logger.debug(f"تخطي تسجيل الشراء في السجل: {log_exc}")
+        return result
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     finally:
-        close_fn = getattr(executor, "close", None)
-        if callable(close_fn):
-            res = close_fn()
-            if asyncio.iscoroutine(res):
-                await res
+        await executor.close()
 
 
 @app.post("/testnet/execute-sell")
@@ -407,19 +439,41 @@ async def execute_testnet_sell(req: ExecuteSellRequest) -> Dict[str, Any]:
         raise HTTPException(status_code=400, detail="يجب تأكيد أمر البيع قبل التنفيذ.")
     executor = SpotTestnetExecutor()
     try:
-        return await executor.execute_market_sell(
+        sell_qty = req.quantity
+        if sell_qty is None or sell_qty <= 0:
+            portfolio = await executor.get_portfolio_holdings()
+            for h in portfolio.get("holdings", []):
+                if h.get("symbol") == req.symbol.upper().strip():
+                    sell_qty = float(h.get("free_qty", 0.0))
+                    break
+        if sell_qty is None or sell_qty <= 0:
+            raise HTTPException(status_code=400, detail=f"لا توجد كمية متاحة للبيع للعملة {req.symbol}")
+
+        result = await executor.execute_market_sell(
             symbol=req.symbol,
-            quantity=req.quantity,
+            quantity=sell_qty,
             confirmed=True,
         )
+        try:
+            ledger = TradeLedger()
+            if hasattr(ledger, "record_trade"):
+                ledger.record_trade(
+                    order_id=str(result.get("order_id", "N/A")),
+                    symbol=req.symbol,
+                    side="SELL",
+                    quantity=float(result.get("filled_qty", sell_qty)),
+                    price=float(result.get("avg_price", 0.0)),
+                    usdt_amount=float(result.get("received_usdt", 0.0)),
+                )
+        except Exception as log_exc:
+            logger.debug(f"تخطي تسجيل البيع في السجل: {log_exc}")
+        return result
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     finally:
-        close_fn = getattr(executor, "close", None)
-        if callable(close_fn):
-            res = close_fn()
-            if asyncio.iscoroutine(res):
-                await res
+        await executor.close()
 
 
 # ==================== مسارات المرحلة الثالثة: إدارة المخاطر ومراقب الصفقات ====================
@@ -435,11 +489,7 @@ async def compute_position_size(req: PositionSizeRequest) -> Dict[str, Any]:
         except Exception:
             balance = 1000.0
         finally:
-            close_fn = getattr(executor, "close", None)
-            if callable(close_fn):
-                res = close_fn()
-                if asyncio.iscoroutine(res):
-                    await res
+            await executor.close()
 
     try:
         return _risk_manager.calculate_position_size(
