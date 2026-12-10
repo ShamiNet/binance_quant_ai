@@ -37,15 +37,26 @@ def _resolve_feature_extractor() -> Optional[Callable[..., pd.DataFrame]]:
     return None
 
 
+def _fmt_price(val: float) -> str:
+    if val >= 1000:
+        return f"{val:.2f}"
+    if val >= 1:
+        return f"{val:.4f}"
+    if val >= 0.01:
+        return f"{val:.5f}"
+    return f"{val:.7f}"
+
+
 class CoinInspector:
     """
     الفاحص التفصيلي للعملة الواحدة:
-    - يدعم الفريمات القياسية (1m, 5m, 15m, 1h, 4h, 1d) وفريمات الثواني (1s, 5s, 15s, 30s)
-    - يدمج تنبؤات LightGBM مع فلاتر الخبراء الكمية (حماية القمم + كشف القيعان + MTF + Order Flow)
+    - يدعم الفريمات القياسية وفريمات الثواني
+    - يدمج تنبؤات LightGBM مع فلاتر الخبراء الكمية والمستشار الدلالي المستمر
     """
 
     SECOND_TIMEFRAMES = {"1s": "1s", "5s": "5s", "15s": "15s", "30s": "30s"}
     MTF_TIMEFRAMES = ["1m", "15m", "1h", "4h"]
+    _LAST_ADVISORY_STATE: Dict[str, Dict[str, Any]] = {}
 
     def __init__(
         self,
@@ -379,6 +390,228 @@ class CoinInspector:
             probs[i] = float(np.clip(score, 0.05, 0.95))
         return probs
 
+    def _build_trade_advisory(
+        self,
+        symbol: str,
+        timeframe: str,
+        df: pd.DataFrame,
+        final_signal: str,
+        last_close: float,
+        last_atr: float,
+        last_prob: float,
+        threshold: float,
+        calc_sl: float,
+        calc_tp1: float,
+        anti_top_now: Dict[str, Any],
+        bottom_now: Dict[str, Any],
+        has_div: bool,
+        has_bull_div: bool,
+        mtf_consensus: Dict[str, Any],
+        order_flow: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """
+        بناء مستطيل النصيحة الدلالية المستمرة (Buy / Sell / Wait to Buy at X / Wait to Sell at Y)
+        مع تتبع حالة التأكيد أو الإلغاء اللحظي عبر التحديثات المتتالية.
+        """
+        ema20 = float(df["ema20"].iloc[-1])
+        ema50 = float(df["ema50"].iloc[-1])
+        rsi = float(df["rsi"].iloc[-1])
+        recent_24 = df.tail(24)
+        swing_low_24 = float(recent_24["low"].astype(float).min())
+        swing_high_24 = float(recent_24["high"].astype(float).max())
+
+        mtf_pct = float(mtf_consensus.get("mtf_consensus_pct", 50.0))
+        bid_wall = float(order_flow.get("bid_wall_price", 0.0))
+        ask_wall = float(order_flow.get("ask_wall_price", 0.0))
+        flow_bias = str(order_flow.get("flow_bias", "BALANCED"))
+
+        ai_pct = round(last_prob * 100.0, 1)
+        thresh_pct = round(threshold * 100.0, 1)
+
+        action = "WAIT_WATCH"
+        short_label = "انتظار ومراقبة"
+        chart_marker_label = "★ نقطة مراقبة"
+        headline = ""
+        rationale = ""
+        target_price = last_close
+        invalidation_price = calc_sl
+        advisory_confidence = ai_pct
+
+        # 1. قرار الشراء الفوري المؤكد
+        if final_signal == "BUY" and mtf_pct >= 52.0 and not anti_top_now["blocked"]:
+            action = "BUY_NOW"
+            short_label = "شراء فوري الآن"
+            chart_marker_label = f"★ شراء الآن {_fmt_price(last_close)}"
+            target_price = round(last_close, 8)
+            invalidation_price = round(calc_sl, 8)
+            advisory_confidence = round(min(98.0, (ai_pct * 0.6) + (mtf_pct * 0.4)), 1)
+            headline = f"نصيحة دلالية: شراء فوري الآن عند {_fmt_price(target_price)} (الهدف {_fmt_price(calc_tp1)})"
+            rationale = (
+                f"توافق نموذج الذكاء الاصطناعي ({ai_pct}% >= {thresh_pct}%) مع إجماع الفريمات الصاعد ({mtf_pct}%) "
+                f"وثبات السعر فوق EMA20 ({_fmt_price(ema20)}). تُلغى الصفقة تلقائياً إذا كسر السعر {_fmt_price(invalidation_price)}."
+            )
+
+        # 2. قرار البيع / جني الأرباح الفوري
+        elif final_signal in {"SELL", "SELL_TP", "SELL_SL"} or (
+            has_div and rsi >= 66.0 and mtf_pct <= 45.0
+        ):
+            action = "SELL_NOW"
+            short_label = "بيع / جني أرباح الآن"
+            chart_marker_label = f"★ بيع الآن {_fmt_price(last_close)}"
+            target_price = round(last_close, 8)
+            invalidation_price = round(last_close + 1.25 * last_atr, 8)
+            advisory_confidence = round(min(96.0, max(62.0, 100.0 - mtf_pct)), 1)
+            headline = f"نصيحة دلالية: بيع / جني أرباح فوري عند {_fmt_price(target_price)}"
+            rationale = (
+                f"ظهور إشارة خروج أو انحراف سلبي مع ضعف إجماع الفريمات ({mtf_pct}%). "
+                f"يُلغى سيناريو الهبوط فقط إذا عاد السعر واخترق {_fmt_price(invalidation_price)}."
+            )
+
+        # 3. انتظار الشراء عند نقطة دعم محددة (ارتداد من قاع أو تصحيح من قمة)
+        elif (
+            bottom_now["is_bottom"]
+            or has_bull_div
+            or (anti_top_now["blocked"] and mtf_pct >= 50.0)
+            or (mtf_pct >= 54.0 and last_close > ema20)
+        ):
+            support_candidates = [
+                lvl
+                for lvl in [ema20, bid_wall, swing_low_24, ema50]
+                if 0 < lvl < last_close and (last_close - lvl) <= (3.5 * last_atr)
+            ]
+            buy_point = (
+                max(support_candidates)
+                if support_candidates
+                else round(last_close - 1.15 * last_atr, 8)
+            )
+            buy_point = round(buy_point, 8)
+            invalidation_price = round(buy_point - 1.45 * last_atr, 8)
+            target_price = buy_point
+
+            dist_atr = abs(last_close - buy_point) / max(last_atr, 1e-9)
+            if dist_atr <= 0.35 and last_prob >= (threshold - 0.06):
+                action = "BUY_ZONE_READY"
+                short_label = "عند نقطة الشراء"
+                chart_marker_label = f"★ نقطة الشراء {_fmt_price(buy_point)}"
+                headline = f"تم الوصول إلى نقطة الشراء المقترحة ({_fmt_price(buy_point)}) — نفّذ الشراء مع تأكيد الشمعة"
+            else:
+                action = "WAIT_BUY_PULLBACK"
+                short_label = f"انتظار الشراء عند {_fmt_price(buy_point)}"
+                chart_marker_label = f"★ شراء منتظر {_fmt_price(buy_point)}"
+                headline = f"نصيحة دلالية: انتظر تراجع السعر للشراء عند {_fmt_price(buy_point)}"
+
+            reason_prefix = (
+                "رصد النظام تشبع قمة حالياً؛ لا تطارد السعر وانتظر التهدئة"
+                if anti_top_now["blocked"]
+                else (
+                    "رصد النظام منطقة قاع/انحراف إيجابي"
+                    if (bottom_now["is_bottom"] or has_bull_div)
+                    else f"الاتجاه العام صاعد (MTF {mtf_pct}%)"
+                )
+            )
+            advisory_confidence = round(min(92.0, (ai_pct * 0.5) + (mtf_pct * 0.5)), 1)
+            rationale = (
+                f"{reason_prefix}. أفضل نقطة دخول كمي هي {_fmt_price(buy_point)} (قرب الدعم/EMA20). "
+                f"تُلغى هذه النصيحة إذا هبط السعر وكسر {_fmt_price(invalidation_price)}."
+            )
+
+        # 4. انتظار تأكيد الشراء باختراق مقاومة محددة
+        elif last_prob >= (threshold - 0.08) and mtf_pct >= 46.0:
+            res_candidates = [
+                lvl
+                for lvl in [ema20, ask_wall, swing_high_24]
+                if lvl > last_close and (lvl - last_close) <= (3.0 * last_atr)
+            ]
+            breakout_point = (
+                min(res_candidates)
+                if res_candidates
+                else round(last_close + 0.85 * last_atr, 8)
+            )
+            breakout_point = round(breakout_point, 8)
+            invalidation_price = round(min(swing_low_24, last_close - 1.4 * last_atr), 8)
+            target_price = breakout_point
+            action = "WAIT_BUY_BREAKOUT"
+            short_label = f"انتظار اختراق {_fmt_price(breakout_point)}"
+            chart_marker_label = f"★ اختراق شراء {_fmt_price(breakout_point)}"
+            advisory_confidence = round(min(88.0, (ai_pct * 0.55) + (mtf_pct * 0.45)), 1)
+            headline = f"نصيحة دلالية: انتظر اختراق والثبات فوق {_fmt_price(breakout_point)} لتأكيد الشراء"
+            rationale = (
+                f"ثقة AI ({ai_pct}%) قريبة من العتبة لكن السعر يحتاج لتجاوز المقاومة {_fmt_price(breakout_point)} "
+                f"لتأكيد الزخم. تُلغى النصيحة بكسر الدعم {_fmt_price(invalidation_price)}."
+            )
+
+        # 5. اتجاه هابط — انتظار البيع عند ارتداد لمقاومة أو تجنب الشراء
+        else:
+            res_candidates = [
+                lvl
+                for lvl in [ema20, ask_wall, ema50, swing_high_24]
+                if lvl > last_close and (lvl - last_close) <= (3.5 * last_atr)
+            ]
+            sell_point = (
+                min(res_candidates)
+                if res_candidates
+                else round(last_close + 1.0 * last_atr, 8)
+            )
+            sell_point = round(sell_point, 8)
+            invalidation_price = round(sell_point + 1.3 * last_atr, 8)
+            target_price = sell_point
+            action = "WAIT_SELL_TARGET"
+            short_label = f"انتظار البيع عند {_fmt_price(sell_point)}"
+            chart_marker_label = f"★ بيع منتظر {_fmt_price(sell_point)}"
+            advisory_confidence = round(min(90.0, max(55.0, 100.0 - mtf_pct)), 1)
+            headline = f"نصيحة دلالية: تجنب الشراء حالياً — نقطة البيع/التخفيف عند {_fmt_price(sell_point)}"
+            rationale = (
+                f"إجماع الفريمات هابط ({mtf_pct}%) وثقة AI منخفضة ({ai_pct}%) مع تدفق ({flow_bias}). "
+                f"إذا كنت تملك العملة فالمستوى {_fmt_price(sell_point)} مناسب للتخفيف، ويُلغى الحظر باختراق {_fmt_price(invalidation_price)}."
+            )
+
+        # تتبع التأكيد المستمر أو الإلغاء مقارنة بالتحديث السابق لنفس العملة والفريم
+        state_key = f"{symbol}_{timeframe}"
+        prev = self._LAST_ADVISORY_STATE.get(state_key)
+        continuity_status = "NEW"
+        continuity_label = "تحليل لحظي نشط — جاري المراقبة المستمرة لتأكيد النقطة"
+        confirm_ticks = 1
+
+        if prev is not None:
+            prev_action = str(prev.get("action", ""))
+            prev_target = float(prev.get("target_price", 0.0))
+            prev_ticks = int(prev.get("confirm_ticks", 1))
+            price_diff_pct = (
+                abs(prev_target - target_price) / max(target_price, 1e-9) * 100.0
+            )
+
+            if prev_action == action and price_diff_pct <= 0.65:
+                confirm_ticks = prev_ticks + 1
+                continuity_status = "CONFIRMED"
+                continuity_label = f"تم تأكيد النصيحة باستمرار ({confirm_ticks} فحوصات متتالية)"
+            elif prev_action.startswith("WAIT_BUY") and action in {"BUY_NOW", "BUY_ZONE_READY"}:
+                confirm_ticks = prev_ticks + 1
+                continuity_status = "TRIGGERED"
+                continuity_label = "تم الوصول لنقطة الشراء وتأكيد الإشارة بالذكاء الاصطناعي!"
+            else:
+                confirm_ticks = 1
+                continuity_status = "INVALIDATED_UPDATED"
+                continuity_label = (
+                    f"تم إلغاء التوجيه السابق ({prev.get('short_label', '')}) وتحديث النقطة تلقائياً"
+                )
+
+        advisory_payload: Dict[str, Any] = {
+            "action": action,
+            "short_label": short_label,
+            "chart_marker_label": chart_marker_label,
+            "headline": headline,
+            "rationale": rationale,
+            "target_price": target_price,
+            "invalidation_price": invalidation_price,
+            "confidence_pct": advisory_confidence,
+            "continuity_status": continuity_status,
+            "continuity_label": continuity_label,
+            "confirm_ticks": confirm_ticks,
+            "updated_at": datetime.now().strftime("%H:%M:%S"),
+        }
+        self._LAST_ADVISORY_STATE[state_key] = advisory_payload
+        return advisory_payload
+
     async def inspect(
         self,
         symbol: str,
@@ -463,7 +696,6 @@ class CoinInspector:
                         sl_price = c - (1.8 * atr)
                         tp1_price = c + (2.4 * atr)
 
-            # وسم شموع القيعان الارتدادية (BOTTOM) إذا لم تُوسم بإشارة شراء/بيع/قمة
             if signals[i] == "HOLD":
                 recent_window = signals[max(0, i - 2) : i]
                 if "BOTTOM" not in recent_window:
@@ -517,6 +749,25 @@ class CoinInspector:
         calc_sl = sl_price if in_position else round(last_close - 1.8 * last_atr, 8)
         calc_tp1 = tp1_price if in_position else round(last_close + 2.4 * last_atr, 8)
         calc_tp2 = round(last_close + 3.8 * last_atr, 8)
+
+        trade_advisory = self._build_trade_advisory(
+            symbol=symbol,
+            timeframe=timeframe,
+            df=df,
+            final_signal=final_signal,
+            last_close=last_close,
+            last_atr=last_atr,
+            last_prob=last_prob,
+            threshold=threshold,
+            calc_sl=calc_sl,
+            calc_tp1=calc_tp1,
+            anti_top_now=anti_top_now,
+            bottom_now=bottom_now,
+            has_div=has_div,
+            has_bull_div=has_bull_div,
+            mtf_consensus=mtf_consensus,
+            order_flow=order_flow,
+        )
 
         time_fmt = "%H:%M:%S" if timeframe in self.SECOND_TIMEFRAMES else "%m-%d %H:%M"
         chart_df = df.tail(90)
@@ -579,6 +830,7 @@ class CoinInspector:
             "stop_loss": round(calc_sl, 8),
             "take_profit_1": round(calc_tp1, 8),
             "take_profit_2": round(calc_tp2, 8),
+            "trade_advisory": trade_advisory,
             "indicators": {
                 "rsi": round(float(last["rsi"]), 2),
                 "ema20": round(float(last["ema20"]), 8),

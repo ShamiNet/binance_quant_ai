@@ -1,12 +1,13 @@
 import asyncio
 from datetime import datetime
-import inspect
 from pathlib import Path
 import threading
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
+import ccxt.async_support as ccxt_async
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
+import pandas as pd
 from pydantic import BaseModel, Field
 
 from ai.predictor import SpotAIPredictor
@@ -26,7 +27,7 @@ logger = get_logger("api_server")
 
 app = FastAPI(
     title="Binance Spot Quantitative AI Trading API",
-    version="3.0.0",
+    version="3.2.0",
 )
 
 app.add_middleware(
@@ -49,6 +50,19 @@ _training_state: Dict[str, Any] = {
 }
 
 _risk_manager = AdvancedRiskManager()
+
+TRAINING_SYMBOLS: List[str] = [
+    "BTC/USDT",
+    "ETH/USDT",
+    "SOL/USDT",
+    "BNB/USDT",
+    "XRP/USDT",
+    "DOGE/USDT",
+    "ADA/USDT",
+    "AVAX/USDT",
+    "LINK/USDT",
+    "SUI/USDT",
+]
 
 
 @app.on_event("startup")
@@ -134,44 +148,99 @@ async def health_check() -> Dict[str, Any]:
     }
 
 
-def _invoke_trainer_safely(timeframe: str, limit: int) -> None:
+async def _fetch_symbol_history_df(
+    exchange: ccxt_async.binance,
+    symbol: str,
+    timeframe: str,
+    target_candles: int = 1800,
+) -> Optional[pd.DataFrame]:
+    """سحب شموع تاريخية مقسمة على دفعات لعملة واحدة وتحويلها إلى DataFrame."""
+    all_rows: List[List[Any]] = []
+    since: Optional[int] = None
+    remaining = min(max(target_candles, 600), 3000)
+
+    # سحب دفعتين بحد أقصى 1000 شمعة لكل دفعة من الأقدم للأحدث
+    tf_ms = int(exchange.parse_timeframe(timeframe) * 1000)
+    now_ms = int(exchange.milliseconds())
+    since = now_ms - (remaining * tf_ms)
+
+    while remaining > 0:
+        batch_limit = min(remaining, 1000)
+        batch = await exchange.fetch_ohlcv(
+            symbol,
+            timeframe=timeframe,
+            since=since,
+            limit=batch_limit,
+        )
+        if not batch:
+            break
+        all_rows.extend(batch)
+        last_ts = int(batch[-1][0])
+        since = last_ts + tf_ms
+        remaining -= len(batch)
+        if len(batch) < batch_limit:
+            break
+
+    if len(all_rows) < 120:
+        return None
+
+    df = pd.DataFrame(
+        [r[:6] for r in all_rows],
+        columns=["timestamp", "open", "high", "low", "close", "volume"],
+    )
+    df = df.drop_duplicates(subset=["timestamp"]).sort_values("timestamp")
+    df.index = pd.to_datetime(df["timestamp"], unit="ms", utc=True)
+    return df
+
+
+async def _async_fetch_and_train(timeframe: str, limit: int) -> Any:
     trainer_cls = getattr(
         ai_trainer_module,
         "SpotAIModelTrainer",
         getattr(ai_trainer_module, "SpotAITrainer", None),
     )
     if trainer_cls is None:
-        raise RuntimeError("لم يتم العثور على كلاس التدريب SpotAIModelTrainer في ai/trainer.py")
+        raise RuntimeError("لم يتم العثور على SpotAIModelTrainer في ai/trainer.py")
 
-    init_sig = inspect.signature(trainer_cls.__init__)
-    init_kwargs: Dict[str, Any] = {}
-    if "timeframe" in init_sig.parameters:
-        init_kwargs["timeframe"] = timeframe
-    if "limit" in init_sig.parameters:
-        init_kwargs["limit"] = limit
+    exchange = ccxt_async.binance({"enableRateLimit": True})
+    symbol_dfs: Dict[str, pd.DataFrame] = {}
+    per_symbol_candles = min(max(limit // 2, 1200), 2000)
 
-    trainer = trainer_cls(**init_kwargs)
+    try:
+        for idx, sym in enumerate(TRAINING_SYMBOLS, start=1):
+            _training_state["message"] = (
+                f"جاري سحب البيانات التاريخية ({idx}/{len(TRAINING_SYMBOLS)}): {sym} على فريم {timeframe}..."
+            )
+            try:
+                df = await _fetch_symbol_history_df(
+                    exchange=exchange,
+                    symbol=sym,
+                    timeframe=timeframe,
+                    target_candles=per_symbol_candles,
+                )
+                if df is not None and len(df) >= 120:
+                    symbol_dfs[sym] = df
+            except Exception as sym_exc:
+                logger.warning(f"تخطي {sym} أثناء سحب بيانات التدريب: {sym_exc}")
+    finally:
+        await exchange.close()
 
-    train_fn = None
-    for method_name in ("train", "train_model", "run", "fit"):
-        candidate = getattr(trainer, method_name, None)
-        if callable(candidate):
-            train_fn = candidate
-            break
+    if len(symbol_dfs) < 3:
+        raise RuntimeError("تعذر سحب بيانات كافية من بايننس لبدء التدريب.")
 
-    if train_fn is None:
-        raise RuntimeError("لم يتم العثور على دالة التدريب داخل SpotAIModelTrainer")
+    _training_state["message"] = (
+        f"تم تجهيز {len(symbol_dfs)} عملات — جاري تحسين Optuna وتدريب LightGBM + CatBoost + XGBoost لفريم {timeframe}..."
+    )
 
-    fn_sig = inspect.signature(train_fn)
-    call_kwargs: Dict[str, Any] = {}
-    if "timeframe" in fn_sig.parameters:
-        call_kwargs["timeframe"] = timeframe
-    if "limit" in fn_sig.parameters:
-        call_kwargs["limit"] = limit
-
-    result = train_fn(**call_kwargs)
-    if inspect.isawaitable(result):
-        asyncio.run(result)
+    trainer = trainer_cls()
+    horizon = 16 if timeframe in {"4h", "1d"} else 24
+    return await asyncio.to_thread(
+        trainer.train_from_datasets,
+        symbol_dfs=symbol_dfs,
+        timeframe=timeframe,
+        horizon=horizon,
+        n_trials=20,
+    )
 
 
 def _run_training_worker(timeframe: str, limit: int) -> None:
@@ -181,21 +250,29 @@ def _run_training_worker(timeframe: str, limit: int) -> None:
                 "is_training": True,
                 "status": "running",
                 "timeframe": timeframe,
-                "message": f"جاري سحب {limit} شمعة وتدريب نموذج LightGBM لفريم {timeframe}...",
+                "message": f"بدء تجهيز بيانات التدريب لفريم {timeframe}...",
                 "started_at": datetime.now().isoformat(),
                 "finished_at": None,
             }
         )
-        _invoke_trainer_safely(timeframe=timeframe, limit=limit)
+
+        metrics = asyncio.run(_async_fetch_and_train(timeframe=timeframe, limit=limit))
 
         _PREDICTOR_CACHE.pop(timeframe, None)
         _get_cached_predictor(timeframe)
+
+        acc_str = f"{metrics.test_accuracy_pct:.1f}%"
+        auc_str = f"{metrics.test_roc_auc:.3f}"
+        thresh_str = f"{metrics.optimal_threshold_pct:.1f}%"
 
         _training_state.update(
             {
                 "is_training": False,
                 "status": "completed",
-                "message": f"اكتمل تدريب نموذج AI لفريم {timeframe} وتم تفعيله بنجاح.",
+                "message": (
+                    f"اكتمل تدريب نموذج AI لفريم {timeframe} بنجاح | "
+                    f"الدقة: {acc_str} | AUC: {auc_str} | العتبة المثلى: {thresh_str}"
+                ),
                 "finished_at": datetime.now().isoformat(),
             }
         )
@@ -223,7 +300,7 @@ async def start_ai_training(req: TrainRequest) -> Dict[str, Any]:
     if tf.endswith("s"):
         raise HTTPException(
             status_code=400,
-            detail="فريمات الثواني تستخدم نموذج 1m تلقائياً؛ اختر 1m أو 15m أو 1h للتدريب.",
+            detail="فريمات الثواني تستخدم نموذج 1m تلقائياً؛ اختر 1m أو 15m أو 1h أو 4h للتدريب.",
         )
 
     thread = threading.Thread(
@@ -476,7 +553,7 @@ async def execute_testnet_sell(req: ExecuteSellRequest) -> Dict[str, Any]:
         await executor.close()
 
 
-# ==================== مسارات المرحلة الثالثة: إدارة المخاطر ومراقب الصفقات ====================
+# ==================== مسارات إدارة المخاطر ومراقب الصفقات ====================
 
 
 @app.post("/risk/position-size")
