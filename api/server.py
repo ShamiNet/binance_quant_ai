@@ -6,6 +6,7 @@ from typing import Any, Dict, List, Optional
 
 from notifications.telegram_bot_handler import InteractiveTelegramBot
 from api.backtest_routes import router as backtest_router
+from api.swing_routes import router as swing_router
 from api.strategy_routes import router as strategy_router
 from api.authentication import ApiAuthentication
 from api.request_types import SpotRequest
@@ -51,6 +52,7 @@ app.add_middleware(
 )
 app.add_middleware(ApiAuthentication)
 app.include_router(backtest_router)
+app.include_router(swing_router)
 app.include_router(strategy_router)
 app.include_router(walk_forward_router)
 app.include_router(model_audit_router)
@@ -354,7 +356,9 @@ async def get_auto_training_status() -> Dict[str, Any]:
     from ai.auto_policy import INTERVALS
     from config.settings import settings
     store = Store(settings.base_dir)
-    return {"interval_seconds": INTERVALS, "state": store.read()}
+    from ai.training_presentation import present
+    state = store.read()
+    return {"interval_seconds": INTERVALS, "state": state, "presentation": present(state)}
 
 
 @app.get("/ai/threshold/{timeframe}")

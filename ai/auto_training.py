@@ -28,6 +28,21 @@ def tick(root, fetch, train, clock=time.time):
                 tf: {'next_due': now + index * 15 * 60, 'phase': 'idle', 'pending': None}
                 for index, tf in enumerate(INTERVALS)}, 'history': []}
         frames = state['frames']
+        # Preserve legacy outcomes before the shared rolling history is pruned.
+        for record in state.get('history', []):
+            if not isinstance(record, dict) or record.get('phase') not in {'promoted', 'rejected'}:
+                continue
+            completed = record.get('at')
+            if type(completed) not in (int, float) or not math.isfinite(completed):
+                continue
+            frame = frames.get(record.get('timeframe'))
+            if frame is None:
+                continue
+            previous = frame.get('last_result') or {}
+            previous_at = previous.get('at')
+            if (type(previous_at) not in (int, float) or not math.isfinite(previous_at)
+                    or completed > previous_at):
+                frame['last_result'] = dict(record)
         state['heartbeat'] = now
         # A manual model change invalidates the frozen comparison immediately.
         for tf, frame in frames.items():
@@ -37,9 +52,14 @@ def tick(root, fetch, train, clock=time.time):
                 if (frame.get('promotion_decision', {}).get('accepted') and
                         fingerprint(active) == pending.get('candidate_hash')):
                     frame.update(phase='promoted', rollback=pending, pending=None,
-                                 next_due=now + INTERVALS[tf])
+                                 next_due=now + INTERVALS[tf], current_reason_codes=['passed'])
+                    record = {'timeframe': tf, 'at': now, 'phase': 'promoted',
+                              **frame['promotion_decision']}
+                    frame['last_result'] = record
+                    state['history'] = (state.get('history', []) + [record])[-12:]
                 else:
-                    frame.update(phase='superseded', pending=None)
+                    frame.update(phase='superseded', pending=None,
+                                 current_reason_codes=['incumbent_changed'], last_transition_at=now)
                 store.save(state)
                 return state
         ready = [(tf, frame) for tf, frame in frames.items()
@@ -51,6 +71,8 @@ def tick(root, fetch, train, clock=time.time):
             store.save(state)
             return state
         tf, frame = (ready or sorted(due, key=lambda pair: pair[1]['next_due']))[0]
+        evaluating = bool(frame.get('pending'))
+        frame['last_attempt'] = now
         try:
             if frame.get('pending'):
                 from ai.auto_evaluation import evaluate
@@ -67,6 +89,7 @@ def tick(root, fetch, train, clock=time.time):
                 record = {'timeframe': tf, 'at': clock(), 'phase': frame['phase'], **result}
                 state['history'] = (state.get('history', []) + [record])[-12:]
                 frame['last_result'] = record
+                frame['current_reason_codes'] = result.get('reason_codes', [result.get('reason', 'unknown')])
                 frame['next_due'] = max(frame['next_due'], clock() + 15 * 60)
             else:
                 active = root / 'models' / f'spot_lgbm_{tf}.joblib'
@@ -82,7 +105,8 @@ def tick(root, fetch, train, clock=time.time):
                     span = incumbent.get('horizon')
                     if type(span) is not int or not 1 <= span <= 96:
                         raise ValueError('Unknown incumbent target horizon')
-                frame.update(phase='training', last_attempt=now, failures=0, promotion_decision={})
+                frame.update(phase='training', last_attempt=now, failures=0, promotion_decision={},
+                             current_reason_codes=[])
                 store.save(state)
                 train(fetch(tf, None), tf, directory, span)
                 candidate = directory / 'candidate.joblib'
@@ -97,13 +121,16 @@ def tick(root, fetch, train, clock=time.time):
                 pending = {'directory': str(directory.relative_to(root)), 'created': created, 'horizon': span,
                            'candidate_hash': fingerprint(candidate), 'incumbent_hash': old_hash}
                 frame.update(phase='awaiting_future_data', pending=pending,
-                             validation_ready_at=ready_at(created, tf, span), next_due=clock() + INTERVALS[tf])
+                             validation_ready_at=ready_at(created, tf, span), next_due=clock() + INTERVALS[tf],
+                             current_reason_codes=['awaiting_future_data'])
         except Exception as error:
             # Do not expose exchange URLs, headers, credentials or arbitrary exception text.
             failures = frame.get('failures', 0) + 1
             pending = frame.get('pending') if failures < 3 else None
             frame.update(phase='evaluation_retry' if pending else 'failed', pending=pending,
                          failures=failures, error_type=type(error).__name__,
+                         current_reason_codes=['evaluation_retry' if pending else
+                                               'evaluation_failed' if evaluating else 'training_failed'],
                          retry_at=clock() + 60 * 60,
                          next_due=clock() + min(INTERVALS[tf], 6 * 60 * 60))
         store.save(state)

@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 import tempfile
+import time
 from contextlib import contextmanager
 
 def fingerprint(path):
@@ -109,7 +110,9 @@ class Store:
             if fingerprint(active) != pending['candidate_hash'] or fingerprint(previous) != pending['incumbent_hash']:
                 raise ValueError('Model changed; rollback refused')
             atomic_bytes(active, previous.read_bytes())
-            state['frames'][timeframe].update(phase='rolled_back', rollback=None, pending=None)
+            state['frames'][timeframe].update(phase='rolled_back', rollback=None, pending=None,
+                                               current_reason_codes=['rolled_back'],
+                                               last_transition_at=time.time())
             self.save(state)
 
     def prune(self, state):

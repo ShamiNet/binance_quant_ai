@@ -22,21 +22,31 @@ def ready_at(created, timeframe, label_horizon=None):
     return created + (evaluation_bars(timeframe, span) + span) * BAR_SECONDS[timeframe]
 
 def judge(y, candidate, incumbent, groups, candidate_threshold, incumbent_threshold, block_bars=24):
-    result = {'accepted': False, 'reason': 'invalid_or_insufficient_evaluation'}
+    result = {'accepted': False, 'reason': 'invalid_or_insufficient_evaluation',
+              'reason_codes': ['invalid_or_insufficient_evaluation']}
     y, candidate, incumbent, groups = map(np.asarray, (y, candidate, incumbent, groups))
     if any(a.ndim != 1 for a in (y, candidate, incumbent, groups)):
+        result['reason_codes'] = ['invalid_dimensions']
         return result
-    if not (len(y) == len(candidate) == len(incumbent) == len(groups)) or len(y) < 120:
+    if not (len(y) == len(candidate) == len(incumbent) == len(groups)):
+        result['reason_codes'] = ['unaligned_samples']
+        return result
+    if len(y) < 120:
+        result['reason_codes'] = ['insufficient_samples']
         return result
     if not np.isin(y, [0, 1]).all() or min(np.sum(y == 0), np.sum(y == 1)) < 20:
+        result['reason_codes'] = ['invalid_or_insufficient_labels']
         return result
     for probabilities in (candidate, incumbent):
         if not np.isfinite(probabilities).all() or ((probabilities < 0) | (probabilities > 1)).any():
+            result['reason_codes'] = ['invalid_probabilities']
             return result
     if not all(np.isfinite(t) and 0 < t < 1 for t in (candidate_threshold, incumbent_threshold)):
+        result['reason_codes'] = ['invalid_thresholds']
         return result
     timestamps = np.unique(groups)
     if len(timestamps) < 4 * block_bars:
+        result['reason_codes'] = ['insufficient_timestamps']
         return result
 
     def metrics(p, threshold):
@@ -61,11 +71,18 @@ def judge(y, candidate, incumbent, groups, candidate_threshold, incumbent_thresh
         indices = np.concatenate([(s + np.arange(block)) % len(timestamps) for s in starts])[:len(timestamps)]
         estimates.append(float(sums[indices].sum() / counts[indices].sum()))
     upper = float(np.quantile(estimates, .95))
-    accepted = (new['auc'] >= .55 and new['auc'] >= old['auc'] + .01
-                and new['ap'] >= max(float(y.mean()) * 1.05, old['ap'])
-                and new['brier'] < min(old['brier'], float(y.mean() * (1 - y.mean())))
-                and new['selected'] >= 20 and new['precision'] >= max(.55, old['precision'])
-                and upper < 0)
-    return {'accepted': bool(accepted), 'reason': 'passed' if accepted else 'quality_gate_rejected',
+    gates = {
+        'auc_floor': new['auc'] >= .55,
+        'auc_improvement': new['auc'] >= old['auc'] + .01,
+        'average_precision': new['ap'] >= max(float(y.mean()) * 1.05, old['ap']),
+        'brier_improvement': new['brier'] < min(old['brier'], float(y.mean() * (1 - y.mean()))),
+        'selection_count': new['selected'] >= 20,
+        'selected_precision': new['precision'] >= max(.55, old['precision']),
+        'brier_confidence': upper < 0,
+    }
+    reasons = [code for code, passed in gates.items() if not passed]
+    accepted = not reasons
+    return {'accepted': accepted, 'reason': 'passed' if accepted else 'quality_gate_rejected',
+            'reason_codes': reasons or ['passed'],
             'candidate': new, 'incumbent': old, 'samples': len(y),
             'timestamps': len(timestamps), 'brier_delta_upper': upper}
