@@ -2,11 +2,12 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Any
-
+import numpy as np
 import joblib
 import pandas as pd
 
 from ai.features import build_features
+from ai.model_metadata import validate_artifact
 from config.settings import settings
 from core.logger import get_logger
 
@@ -36,6 +37,7 @@ class SpotAIPredictor:
 
         try:
             artifact: dict[str, Any] = joblib.load(self.model_path)
+            validate_artifact(artifact, self.timeframe)
             self.feature_columns = list(artifact["feature_columns"])
             if "optimal_threshold_pct" in artifact and artifact["optimal_threshold_pct"] is not None:
                 self.optimal_threshold_pct = float(artifact["optimal_threshold_pct"])
@@ -86,3 +88,27 @@ class SpotAIPredictor:
         except Exception as exc:
             logger.warning("تعذر حساب توقع الذكاء الاصطناعي: %s", exc)
             return None
+
+    def predict_batch_probabilities(self, enriched_df: pd.DataFrame) -> np.ndarray:
+        """حساب مصفوفة احتمالات النجاح (0% إلى 100%) لجميع الشموع دفعة واحدة للاختبار الرجعي."""
+        n = len(enriched_df)
+        probs = np.zeros(n, dtype=float)
+        if not self.is_ready or n == 0:
+            return probs
+
+        features = enriched_df[self.feature_columns]
+        valid_mask = ~features.isna().any(axis=1)
+        if not valid_mask.any():
+            return probs
+
+        valid_rows = features.loc[valid_mask]
+        if self.ensemble_models:
+            weighted = np.zeros(len(valid_rows), dtype=float)
+            for weight, clf in self.ensemble_models.values():
+                weighted += weight * clf.predict_proba(valid_rows)[:, 1]
+            probs[valid_mask.to_numpy()] = np.round(weighted * 100.0, 2)
+        else:
+            probs[valid_mask.to_numpy()] = np.round(
+                self.legacy_model.predict_proba(valid_rows)[:, 1] * 100.0, 2
+            )
+        return probs        

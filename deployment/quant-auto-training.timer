@@ -1,0 +1,11 @@
+[Unit]
+Description=Check per-timeframe training eligibility and future validation
+
+[Timer]
+OnActiveSec=1min
+OnUnitInactiveSec=15min
+AccuracySec=30s
+Unit=quant-auto-training.service
+
+[Install]
+WantedBy=timers.target

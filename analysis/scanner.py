@@ -12,6 +12,7 @@ from ai.predictor import SpotAIPredictor
 from analysis.indicators import add_technical_indicators
 from analysis.quant_filters import QuantExpertFilters
 from core.logger import get_logger
+from strategy.resolver import resolve_strategy, protection_levels
 from data.binance_client import BinanceDataClient
 
 logger = get_logger(__name__)
@@ -32,6 +33,7 @@ class SpotSignal:
     volume_ratio: float
     ai_confidence_pct: float | None
     reasons: list[str]
+    strategy_revision: int = 0
 
 
 class SpotMarketScanner:
@@ -67,6 +69,10 @@ class SpotMarketScanner:
         if df is None or len(df) < 55:
             return None
 
+        params = resolve_strategy(symbol, timeframe, dict(
+            min_ai_confidence=self.min_ai_confidence, sl_mult=1.5, tp_mult=2.))
+        if params["revision"] and not getattr(self.predictor, "is_ready", False):
+            return None
         enriched = add_technical_indicators(df)
 
         closed = enriched.iloc[-2]
@@ -128,19 +134,22 @@ class SpotMarketScanner:
         if self.predictor is not None and self.predictor.is_ready:
             ai_score = self.predictor.predict_probability(df, btc_df=btc_df)
             if ai_score is not None:
-                if ai_score < self.min_ai_confidence:
+                if ai_score < params["min_ai_confidence"]:
                     logger.info(
                         "تم استبعاد %s فنياً لأن تقييم الذكاء الاصطناعي (%.1f%%) أقل من الحد (%.1f%%).",
                         symbol,
                         ai_score,
-                        self.min_ai_confidence,
+                        params["min_ai_confidence"],
                     )
                     return None
                 reasons.append(f"تقييم الذكاء الاصطناعي المجمّع للنجاح: {ai_score:.1f}%")
 
-        stop_loss = close_price - (1.5 * atr)
-        take_profit_1 = close_price + (2.0 * atr)
-        take_profit_2 = close_price + (3.5 * atr)
+        if params['revision'] and ai_score is None:
+            return None
+        try:
+            stop_loss, take_profit_1, take_profit_2 = protection_levels(close_price, atr, params)
+        except ValueError:
+            return None
 
         risk_pct = ((close_price - stop_loss) / close_price) * 100.0
         reward_pct = ((take_profit_1 - close_price) / close_price) * 100.0
@@ -165,6 +174,7 @@ class SpotMarketScanner:
             volume_ratio=vol_ratio,
             ai_confidence_pct=ai_score,
             reasons=reasons,
+            strategy_revision=params["revision"],
         )
 
     async def _verify_order_book_liquidity(

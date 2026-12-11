@@ -1,0 +1,24 @@
+[Unit]
+Description=Quant isolated AI candidate training and prospective validation
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/binance_quant_ai
+ExecStart=/opt/binance_quant_ai/.venv/bin/python -m ai.auto_training
+Environment=OMP_NUM_THREADS=1
+Environment=OPENBLAS_NUM_THREADS=1
+Environment=MKL_NUM_THREADS=1
+Environment=NUMEXPR_NUM_THREADS=1
+CPUQuota=50%
+MemoryMax=2G
+Nice=15
+TimeoutStartSec=45min
+UMask=077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/binance_quant_ai/models /opt/binance_quant_ai/state /opt/binance_quant_ai/logs
+

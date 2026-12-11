@@ -4,6 +4,16 @@ from pathlib import Path
 import threading
 from typing import Any, Dict, List, Optional
 
+from notifications.telegram_bot_handler import InteractiveTelegramBot
+from api.backtest_routes import router as backtest_router
+from api.strategy_routes import router as strategy_router
+from api.authentication import ApiAuthentication
+from api.request_types import SpotRequest
+from api.walk_forward_routes import router as walk_forward_router
+from backtest.worker import WorkerBusy
+from starlette.responses import JSONResponse
+from strategy.parameters import normalize_symbol
+
 import ccxt.async_support as ccxt_async
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
@@ -11,6 +21,8 @@ import pandas as pd
 from pydantic import BaseModel, Field
 
 from ai.predictor import SpotAIPredictor
+from ai.model_metadata import predictor_threshold
+from api.model_audit_routes import router as model_audit_router
 import ai.trainer as ai_trainer_module
 from analysis.coin_inspector import CoinInspector
 from analysis.scanner import SpotMarketScanner
@@ -32,11 +44,20 @@ app = FastAPI(
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=[],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+app.add_middleware(ApiAuthentication)
+app.include_router(backtest_router)
+app.include_router(strategy_router)
+app.include_router(walk_forward_router)
+app.include_router(model_audit_router)
+
+@app.exception_handler(WorkerBusy)
+async def busy_worker_response(request, error):
+    return JSONResponse({'detail': str(error)}, status_code=429)
 
 _PREDICTOR_CACHE: Dict[str, tuple[float, SpotAIPredictor]] = {}
 
@@ -65,10 +86,13 @@ TRAINING_SYMBOLS: List[str] = [
 ]
 
 
+_telegram_bot = InteractiveTelegramBot(api_base_url="http://127.0.0.1:8555")
+
+
 @app.on_event("startup")
 async def _on_startup() -> None:
     _risk_manager.ensure_started()
-
+    _telegram_bot.ensure_started()
 
 def _get_cached_predictor(timeframe: str) -> SpotAIPredictor:
     tf = "1m" if timeframe in {"1s", "5s", "15s", "30s"} else timeframe
@@ -102,19 +126,19 @@ class ScannerRunRequest(BaseModel):
     notify_telegram: bool = True
 
 
-class ExecuteBuyRequest(BaseModel):
+class ExecuteBuyRequest(SpotRequest):
     symbol: str
     usdt_amount: float = Field(..., gt=0)
     confirmed: bool = False
 
 
-class ExecuteSellRequest(BaseModel):
+class ExecuteSellRequest(SpotRequest):
     symbol: str
     quantity: Optional[float] = None
     confirmed: bool = False
 
 
-class PositionSizeRequest(BaseModel):
+class PositionSizeRequest(SpotRequest):
     symbol: str
     entry_price: float = Field(..., gt=0)
     stop_loss: float = Field(..., gt=0)
@@ -122,7 +146,7 @@ class PositionSizeRequest(BaseModel):
     account_balance: Optional[float] = None
 
 
-class GuardRegisterRequest(BaseModel):
+class GuardRegisterRequest(SpotRequest):
     symbol: str
     quantity: float = Field(..., gt=0)
     entry_price: float = Field(..., gt=0)
@@ -132,6 +156,8 @@ class GuardRegisterRequest(BaseModel):
     break_even_enabled: bool = True
     trailing_stop_enabled: bool = True
     trailing_stop_pct: float = 1.2
+    timeframe: Optional[str] = None
+    strategy_revision: int = Field(default=0, ge=0)
 
 
 class GuardToggleRequest(BaseModel):
@@ -140,10 +166,11 @@ class GuardToggleRequest(BaseModel):
 
 @app.get("/health")
 async def health_check() -> Dict[str, Any]:
-    _risk_manager.ensure_started()
     return {
         "status": "ok",
         "mode": "SPOT_ONLY",
+        "release": "quant-wf-r1",
+        "authentication": "required",
         "timestamp": datetime.now().isoformat(),
     }
 
@@ -321,21 +348,23 @@ async def get_ai_training_status() -> Dict[str, Any]:
     return dict(_training_state)
 
 
+@app.get("/ai/auto-training/status")
+async def get_auto_training_status() -> Dict[str, Any]:
+    from ai.auto_store import Store
+    from ai.auto_policy import INTERVALS
+    from config.settings import settings
+    store = Store(settings.base_dir)
+    return {"interval_seconds": INTERVALS, "state": store.read()}
+
+
 @app.get("/ai/threshold/{timeframe}")
 async def get_optimal_threshold(timeframe: str) -> Dict[str, Any]:
     predictor = _get_cached_predictor(timeframe)
-    raw_thresh = float(
-        getattr(
-            predictor,
-            "threshold",
-            getattr(predictor, "optimal_threshold", getattr(Settings, "AI_CONFIDENCE_THRESHOLD", 0.62)),
-        )
-    )
-    pct = raw_thresh * 100.0 if raw_thresh <= 1.0 else raw_thresh
+    pct = predictor_threshold(predictor)
     return {
         "timeframe": timeframe,
         "optimal_threshold_pct": round(pct, 2),
-        "model_loaded": bool(getattr(predictor, "models", None) or getattr(predictor, "model", None)),
+        "model_loaded": bool(getattr(predictor, "is_ready", False)),
     }
 
 
@@ -425,7 +454,7 @@ async def run_market_scanner(req: ScannerRunRequest) -> Dict[str, Any]:
         return {
             "timeframe": req.timeframe,
             "count": len(signals),
-            "ai_model_loaded": bool(getattr(predictor, "models", None) or getattr(predictor, "model", None)),
+            "ai_model_loaded": bool(getattr(predictor, "is_ready", False)),
             "applied_threshold_pct": round(applied_pct, 2),
             "signals": signals,
         }
@@ -483,6 +512,12 @@ async def get_testnet_trades(limit: int = Query(default=50, ge=1, le=200)) -> Di
 async def execute_testnet_buy(req: ExecuteBuyRequest) -> Dict[str, Any]:
     if not req.confirmed:
         raise HTTPException(status_code=400, detail="يجب تأكيد أمر الشراء قبل التنفيذ.")
+    try:
+        symbol = normalize_symbol(req.symbol)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if _risk_manager.positions.get(symbol, {}).get('status') == 'ACTIVE':
+        raise HTTPException(status_code=409, detail='يوجد مركز محمي لهذه العملة؛ أُوقف الشراء الإضافي للحفاظ على الحماية.')
     executor = SpotTestnetExecutor()
     try:
         result = await executor.execute_market_buy(
@@ -600,6 +635,8 @@ async def register_guarded_position(req: GuardRegisterRequest) -> Dict[str, Any]
             break_even_enabled=req.break_even_enabled,
             trailing_stop_enabled=req.trailing_stop_enabled,
             trailing_stop_pct=req.trailing_stop_pct,
+            timeframe=req.timeframe,
+            strategy_revision=req.strategy_revision,
         )
         return {"status": "registered", "position": record}
     except Exception as exc:

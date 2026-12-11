@@ -13,7 +13,7 @@ logger = get_logger(__name__)
 
 
 class TelegramNotifier:
-    """مُرسل إشعارات غير متزامن إلى بوت تيليجرام."""
+    """مُرسل إشعارات غير متزامن إلى بوت تيليجرام مع دعم الأزرار التفاعلية (Inline Keyboard)."""
 
     def __init__(
         self,
@@ -27,18 +27,26 @@ class TelegramNotifier:
     def is_configured(self) -> bool:
         return bool(self.bot_token and self.chat_id)
 
-    async def send_text(self, message: str) -> bool:
-        if not self.is_configured:
+    async def send_text(
+        self,
+        message: str,
+        reply_markup: dict[str, Any] | None = None,
+        target_chat_id: str | None = None,
+    ) -> bool:
+        chat = (target_chat_id or self.chat_id).strip()
+        if not self.bot_token or not chat:
             logger.warning("إعدادات تيليجرام غير مكتملة في ملف .env؛ تم تخطي الإرسال.")
             return False
 
         url = f"https://api.telegram.org/bot{self.bot_token}/sendMessage"
         payload: dict[str, Any] = {
-            "chat_id": self.chat_id,
+            "chat_id": chat,
             "text": message,
             "parse_mode": "HTML",
             "disable_web_page_preview": True,
         }
+        if reply_markup is not None:
+            payload["reply_markup"] = reply_markup
 
         try:
             timeout = aiohttp.ClientTimeout(total=15)
@@ -89,4 +97,30 @@ class TelegramNotifier:
             f"━━━━━━━━━━━━━━━━━━━━\n"
             f"⚠️ <i>تنبيه تحليلي آلي للسوق الفوري فقط — التزم بإدارة رأس المال.</i>"
         )
-        return await self.send_text(msg)
+
+        base_coin = signal.symbol.replace("/USDT", "").strip()
+        keyboard = {
+            "inline_keyboard": [
+                [
+                    {
+                        "text": f"🔍 فحص لحظي ({base_coin})",
+                        "callback_data": f"inspect:{base_coin}:{signal.timeframe}",
+                    },
+                    {
+                        "text": "💼 المحفظة",
+                        "callback_data": "menu:portfolio",
+                    },
+                ],
+                [
+                    {
+                        "text": "🟢 شراء 50$ Testnet",
+                        "callback_data": f"buy_ask:{base_coin}:50",
+                    },
+                    {
+                        "text": "🟢 شراء 100$ Testnet",
+                        "callback_data": f"buy_ask:{base_coin}:100",
+                    },
+                ],
+            ]
+        }
+        return await self.send_text(msg, reply_markup=keyboard)

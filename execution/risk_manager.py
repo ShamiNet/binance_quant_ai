@@ -140,9 +140,13 @@ class AdvancedRiskManager:
         break_even_enabled: bool = True,
         trailing_stop_enabled: bool = True,
         trailing_stop_pct: float = 1.2,
+        timeframe: str | None = None,
+        strategy_revision: int = 0,
     ) -> Dict[str, Any]:
         """تسجيل صفقة فورية في مراقب الحماية الآلي في الخلفية."""
         sym = self._normalize_symbol(symbol)
+        if self.positions.get(sym, {}).get("status") == "ACTIVE":
+            raise ValueError("An active guarded position already exists; protection was preserved.")
         qty = float(quantity)
         entry = float(entry_price)
         sl = float(stop_loss)
@@ -163,6 +167,8 @@ class AdvancedRiskManager:
             "quantity": qty,
             "entry_price": round(entry, 8),
             "initial_stop_loss": round(sl, 8),
+            "timeframe": timeframe,
+            "strategy_revision": strategy_revision,
             "stop_loss": round(sl, 8),
             "take_profit_1": round(tp1, 8),
             "take_profit_2": round(tp2, 8),

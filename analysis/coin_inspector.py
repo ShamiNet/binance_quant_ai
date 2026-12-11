@@ -11,6 +11,9 @@ from ai.predictor import SpotAIPredictor
 from analysis.quant_filters import QuantExpertFilters
 from config.settings import Settings
 from core.logger import get_logger
+from strategy.resolver import resolve_strategy, protection_levels
+from analysis.inspection_prediction import compute_probabilities, indexed_candles
+from backtest.history import closed_history
 from data.binance_client import BinanceDataClient
 
 logger = get_logger("coin_inspector")
@@ -309,8 +312,8 @@ class CoinInspector:
             ],
             axis=1,
         ).max(axis=1)
-        out["atr"] = tr.rolling(14).mean().bfill().fillna(close * 0.005)
-        out["vol_ma20"] = volume.rolling(20).mean().bfill().replace(0.0, 1.0)
+        out["atr"] = tr.rolling(14, min_periods=1).mean().fillna(close * 0.005)
+        out["vol_ma20"] = volume.rolling(20, min_periods=1).mean().replace(0.0, 1.0)
         out["vol_ratio"] = (volume / out["vol_ma20"]).fillna(1.0)
         return out
 
@@ -326,69 +329,7 @@ class CoinInspector:
         return extractor(df)
 
     async def _compute_ai_probs(self, df: pd.DataFrame, symbol: str, timeframe: str) -> List[float]:
-        predictor = self._get_predictor(timeframe)
-        n = len(df)
-        probs = [0.5] * n
-
-        models_list = getattr(predictor, "models", None)
-        if not models_list and getattr(predictor, "model", None) is not None:
-            models_list = [getattr(predictor, "model")]
-
-        if models_list:
-            try:
-                btc_df = None
-                if symbol != "BTC/USDT":
-                    try:
-                        btc_tf = "1m" if timeframe in self.SECOND_TIMEFRAMES else timeframe
-                        btc_raw = await self._raw_fetch_ohlcv(
-                            symbol="BTC/USDT", timeframe=btc_tf, limit=max(n, 120)
-                        )
-                        parsed_btc = self._to_ohlcv_df(btc_raw)
-                        if len(parsed_btc) > 0:
-                            btc_df = parsed_btc
-                    except Exception:
-                        btc_df = None
-
-                feat_df = self._build_feature_dataframe(df, btc_df=btc_df)
-                if feat_df is not None and len(feat_df) > 0:
-                    model_cols = (
-                        getattr(predictor, "feature_columns", None)
-                        or getattr(predictor, "features", None)
-                        or list(feat_df.columns)
-                    )
-                    for col in model_cols:
-                        if col not in feat_df.columns:
-                            feat_df[col] = 0.0
-                    X = feat_df[model_cols].replace([np.inf, -np.inf], np.nan).fillna(0.0)
-                    preds = [m.predict_proba(X)[:, 1] for m in models_list]
-                    avg_preds = np.mean(preds, axis=0)
-                    offset = n - len(avg_preds)
-                    for i, p in enumerate(avg_preds):
-                        if 0 <= offset + i < n:
-                            probs[offset + i] = float(np.clip(p, 0.01, 0.99))
-                    return probs
-            except Exception as exc:
-                logger.warning(f"استخدام التقييم الهجين بسبب تعذر التنبؤ الدفعي: {exc}")
-
-        for i in range(n):
-            c = float(df["close"].iloc[i])
-            e20 = float(df["ema20"].iloc[i])
-            e50 = float(df["ema50"].iloc[i])
-            rsi = float(df["rsi"].iloc[i])
-            mh = float(df["macd_hist"].iloc[i])
-            score = 0.50
-            if c > e20:
-                score += 0.07
-            if e20 > e50:
-                score += 0.07
-            if 48 <= rsi <= 68:
-                score += 0.06
-            elif rsi > 75:
-                score -= 0.08
-            if mh > 0:
-                score += 0.05
-            probs[i] = float(np.clip(score, 0.05, 0.95))
-        return probs
+        return await compute_probabilities(self, df, symbol, timeframe)
 
     def _build_trade_advisory(
         self,
@@ -627,24 +568,20 @@ class CoinInspector:
         if len(df) < 35:
             raise ValueError(f"عدد الشموع المتاح ({len(df)}) غير كافٍ للتحليل الفني")
 
+        df = closed_history(indexed_candles(df), timeframe).reset_index(drop=True)
+        if len(df) < 55:
+            raise ValueError("Insufficient closed candles for inspection.")
         df = self._add_indicators(df)
         ai_probs = await self._compute_ai_probs(df, symbol=symbol, timeframe=timeframe)
         df["ai_prob"] = ai_probs
 
         predictor = self._get_predictor(timeframe)
-        default_thresh = float(
-            getattr(
-                predictor,
-                "threshold",
-                getattr(predictor, "optimal_threshold", getattr(Settings, "AI_CONFIDENCE_THRESHOLD", 0.62)),
-            )
-        )
-        effective_min_conf = (
-            min_ai_confidence if min_ai_confidence is not None else self.default_min_ai_confidence
-        )
-        threshold = float(effective_min_conf) if effective_min_conf is not None else default_thresh
-        if threshold > 1.0:
-            threshold = threshold / 100.0
+        default_thresh = getattr(predictor, 'optimal_threshold_pct', None) or 62.
+        effective = min_ai_confidence if min_ai_confidence is not None else self.default_min_ai_confidence
+        params = resolve_strategy(symbol, timeframe, dict(
+            min_ai_confidence=effective if effective is not None else default_thresh,
+            sl_mult=1.8, tp_mult=2.4))
+        threshold = params['min_ai_confidence'] / float(50 + 50)
 
         signals: List[str] = ["HOLD"] * len(df)
         in_position = False
@@ -693,8 +630,8 @@ class CoinInspector:
                         signals[i] = "BUY"
                         in_position = True
                         entry_price = c
-                        sl_price = c - (1.8 * atr)
-                        tp1_price = c + (2.4 * atr)
+                        sl_price = c - (params['sl_mult'] * atr)
+                        tp1_price = c + (params['tp_mult'] * atr)
 
             if signals[i] == "HOLD":
                 recent_window = signals[max(0, i - 2) : i]
@@ -746,9 +683,12 @@ class CoinInspector:
             final_signal = "BOTTOM"
 
         calc_entry = entry_price if in_position else last_close
-        calc_sl = sl_price if in_position else round(last_close - 1.8 * last_atr, 8)
-        calc_tp1 = tp1_price if in_position else round(last_close + 2.4 * last_atr, 8)
-        calc_tp2 = round(last_close + 3.8 * last_atr, 8)
+        if in_position:
+            calc_sl, calc_tp1 = sl_price, tp1_price
+            calc_tp2 = calc_entry + (calc_tp1 - calc_entry) * 1.6
+        else:
+            calc_sl, calc_tp1, calc_tp2 = protection_levels(last_close, last_atr, params)
+
 
         trade_advisory = self._build_trade_advisory(
             symbol=symbol,
@@ -816,7 +756,7 @@ class CoinInspector:
             "order_flow": order_flow,
         }
 
-        has_models = bool(getattr(predictor, "models", None) or getattr(predictor, "model", None))
+        has_models = bool(getattr(predictor, "is_ready", False))
 
         return {
             "symbol": symbol,
@@ -826,6 +766,7 @@ class CoinInspector:
             "ai_confidence": round(last_prob * 100.0, 2),
             "ai_threshold": round(threshold * 100.0, 2),
             "model_loaded": has_models,
+            "strategy_revision": params["revision"],
             "entry_price": round(calc_entry, 8),
             "stop_loss": round(calc_sl, 8),
             "take_profit_1": round(calc_tp1, 8),
@@ -843,6 +784,7 @@ class CoinInspector:
             },
             "expert_filters": expert_filters,
             "backtest": {
+                "validation_mode": "diagnostic_only",
                 "total_trades": total_trades,
                 "win_rate": win_rate,
                 "net_pnl_pct": net_pnl,

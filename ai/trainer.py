@@ -19,6 +19,12 @@ from xgboost import XGBClassifier
 from ai.features import FEATURE_COLUMNS, build_features, create_triple_barrier_labels
 from config.settings import settings
 from core.logger import get_logger
+from ai.temporal_validation import PurgedTimestampSplit, split_holdout, validate_training_history
+from backtest.history import closed_history
+from ai.provenance import training_provenance
+from ai.portable_xgb import make_ensemble_portable
+from ai.auto_store import dump_artifact
+from ai.training_guard import serialized_training
 
 optuna.logging.set_verbosity(optuna.logging.WARNING)
 logger = get_logger(__name__)
@@ -43,8 +49,8 @@ class TrainingMetrics:
 class SpotAIModelTrainer:
     """مدرب احترافي يجمع Optuna و Purged Walk-Forward و Ensemble المعاير زمنياً مع SHAP."""
 
-    def __init__(self) -> None:
-        self.models_dir = settings.base_dir / "models"
+    def __init__(self, models_dir: Path | None = None) -> None:
+        self.models_dir = models_dir if models_dir is not None else settings.base_dir / "models"
         self.models_dir.mkdir(parents=True, exist_ok=True)
 
     def get_model_path(self, timeframe: str) -> Path:
@@ -70,6 +76,7 @@ class SpotAIModelTrainer:
             importances = pd.Series(model.feature_importances_, index=FEATURE_COLUMNS).sort_values(ascending=False)
             return list(importances.head(top_k).index)
 
+    @serialized_training
     def train_from_datasets(
         self,
         symbol_dfs: dict[str, pd.DataFrame],
@@ -82,7 +89,12 @@ class SpotAIModelTrainer:
 
         for symbol, df in symbol_dfs.items():
             try:
-                feat_df = build_features(df, btc_df=btc_df)
+                df = closed_history(df, timeframe)
+                validate_training_history(df, timeframe)
+                context = closed_history(btc_df, timeframe) if btc_df is not None else None
+                if context is not None:
+                    validate_training_history(context, timeframe)
+                feat_df = build_features(df, btc_df=context)
                 labeled_df = create_triple_barrier_labels(feat_df, horizon=horizon)
 
                 # تصفية Meta-Labeling: التركيز على الإشارات الصاعدة الأولية
@@ -107,9 +119,8 @@ class SpotAIModelTrainer:
 
         # تقسيم زمني صارم مع فجوة عزل (Embargo) لمنع تداخل صفقات الحواجز الثلاثة
         embargo = max(horizon * 2, 24)
-        split_idx = int(total_samples * 0.80)
-        train_df = full_df.iloc[: max(100, split_idx - embargo)]
-        test_df = full_df.iloc[split_idx:]
+        duration = pd.Timedelta(timeframe.replace('m', 'min'))
+        train_df, test_df = split_holdout(full_df, duration * embargo)
 
         X_train = train_df[FEATURE_COLUMNS]
         y_train = train_df["target"].astype(int)
@@ -121,7 +132,7 @@ class SpotAIModelTrainer:
             n_trials,
         )
 
-        tscv = TimeSeriesSplit(n_splits=4, gap=embargo)
+        tscv = PurgedTimestampSplit(n_splits=4, embargo=duration * embargo)
 
         def objective(trial: optuna.Trial) -> float:
             params = {
@@ -136,6 +147,7 @@ class SpotAIModelTrainer:
                 "reg_lambda": trial.suggest_float("reg_lambda", 1e-3, 5.0, log=True),
                 "random_state": 42,
                 "verbose": -1,
+                "n_jobs": 1,
             }
 
             fold_scores: list[float] = []
@@ -155,7 +167,7 @@ class SpotAIModelTrainer:
 
         study = optuna.create_study(direction="maximize")
         study.optimize(objective, n_trials=n_trials, show_progress_bar=False)
-        best_lgb_params = {**study.best_params, "random_state": 42, "verbose": -1}
+        best_lgb_params = {**study.best_params, "random_state": 42, "verbose": -1, "n_jobs": 1}
 
         logger.info(
             "اكتمل Optuna (أفضل معيار مركب: %.4f). جاري تدريب النماذج الثلاثة المعايرة زمنياً...",
@@ -163,7 +175,7 @@ class SpotAIModelTrainer:
         )
 
         # تقسيم زمني للمعايرة (TimeSeriesSplit) لمنع أي تسرب مستقبلي
-        cal_cv = TimeSeriesSplit(n_splits=3, gap=embargo)
+        cal_cv = PurgedTimestampSplit(n_splits=3, embargo=duration * embargo)
 
         # 1. LightGBM معاير زمنياً
         base_lgb = lgb.LGBMClassifier(**best_lgb_params)
@@ -178,6 +190,8 @@ class SpotAIModelTrainer:
             l2_leaf_reg=5.0,
             random_seed=42,
             verbose=0,
+            thread_count=1,
+            allow_writing_files=False,
         )
         cal_cat = CalibratedClassifierCV(base_cat, method="sigmoid", cv=cal_cv)
         cal_cat.fit(X_train, y_train)
@@ -193,6 +207,7 @@ class SpotAIModelTrainer:
             reg_lambda=2.0,
             eval_metric="logloss",
             random_state=42,
+            n_jobs=1,
         )
         cal_xgb = CalibratedClassifierCV(base_xgb, method="sigmoid", cv=cal_cv)
         cal_xgb.fit(X_train, y_train)
@@ -240,10 +255,11 @@ class SpotAIModelTrainer:
             "optimal_threshold_pct": opt_thresh_pct,
             "top_features": top_features,
             "trained_symbols": list(symbol_dfs.keys()),
+            "provenance": training_provenance(train_df, test_df, FEATURE_COLUMNS, horizon),
         }
 
         model_path = self.get_model_path(timeframe)
-        joblib.dump(artifact, model_path)
+        dump_artifact(make_ensemble_portable(artifact), model_path)
         logger.info(
             "تم حفظ النموذج المجمّع الاحترافي (العتبة المثلى: %.2f%%) في: %s",
             opt_thresh_pct,

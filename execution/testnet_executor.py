@@ -1,4 +1,6 @@
 from __future__ import annotations
+import math
+from strategy.parameters import normalize_symbol
 
 import os
 from typing import Any
@@ -125,16 +127,21 @@ class SpotTestnetExecutor:
     ) -> dict[str, Any]:
         if not confirmed:
             raise PermissionError("تم رفض التنفيذ: يجب تأكيد أمر الشراء يدوياً (confirmed=True).")
+        symbol = normalize_symbol(symbol)
+        if not math.isfinite(usdt_amount):
+            raise ValueError('Trade amount must be finite.')
         if usdt_amount <= 10.0:
             raise ValueError("الحد الأدنى للشراء التجريبي هو 10 USDT.")
 
         await self.exchange.load_markets()
         if symbol not in self.exchange.markets:
             raise ValueError(f"الزوج {symbol} غير متاح في سوق بايننس الفوري.")
+        if self.exchange.markets[symbol].get('spot') is not True:
+            raise ValueError('Only Spot markets are allowed.')
 
         ticker = await self.exchange.fetch_ticker(symbol)
         last_price = float(ticker["last"])
-        if last_price <= 0:
+        if not math.isfinite(last_price) or last_price <= 0:
             raise RuntimeError(f"سعر غير صالح للعملة {symbol}")
 
         raw_qty = usdt_amount / last_price
@@ -174,12 +181,17 @@ class SpotTestnetExecutor:
         """تنفيذ أمر بيع فوري (Market Sell) على Spot Testnet بعد التأكيد اليدوي."""
         if not confirmed:
             raise PermissionError("تم رفض التنفيذ: يجب تأكيد أمر البيع يدوياً (confirmed=True).")
+        symbol = normalize_symbol(symbol)
+        if not math.isfinite(quantity):
+            raise ValueError('Trade quantity must be finite.')
         if quantity <= 0:
             raise ValueError("كمية البيع يجب أن تكون أكبر من الصفر.")
 
         await self.exchange.load_markets()
         if symbol not in self.exchange.markets:
             raise ValueError(f"الزوج {symbol} غير متاح في سوق بايننس الفوري.")
+        if self.exchange.markets[symbol].get('spot') is not True:
+            raise ValueError('Only Spot markets are allowed.')
 
         precise_qty = float(self.exchange.amount_to_precision(symbol, quantity))
         if precise_qty <= 0:
