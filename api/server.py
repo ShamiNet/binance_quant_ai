@@ -10,6 +10,9 @@ from api.swing_routes import router as swing_router
 from api.strategy_routes import router as strategy_router
 from api.authentication import ApiAuthentication
 from api.request_types import SpotRequest
+from api.entry_context import EntryContext
+from api.assistant_routes import router as assistant_router
+from api.paper_trial_routes import router as paper_trial_router, start as start_paper_trial, stop as stop_paper_trial
 from api.walk_forward_routes import router as walk_forward_router
 from backtest.worker import WorkerBusy
 from starlette.responses import JSONResponse
@@ -56,6 +59,8 @@ app.include_router(swing_router)
 app.include_router(strategy_router)
 app.include_router(walk_forward_router)
 app.include_router(model_audit_router)
+app.include_router(assistant_router)
+app.include_router(paper_trial_router)
 
 @app.exception_handler(WorkerBusy)
 async def busy_worker_response(request, error):
@@ -95,6 +100,12 @@ _telegram_bot = InteractiveTelegramBot(api_base_url="http://127.0.0.1:8555")
 async def _on_startup() -> None:
     _risk_manager.ensure_started()
     _telegram_bot.ensure_started()
+    start_paper_trial()
+
+
+@app.on_event('shutdown')
+async def _stop_paper_trial() -> None:
+    await stop_paper_trial()
 
 def _get_cached_predictor(timeframe: str) -> SpotAIPredictor:
     tf = "1m" if timeframe in {"1s", "5s", "15s", "30s"} else timeframe
@@ -129,6 +140,7 @@ class ScannerRunRequest(BaseModel):
 
 
 class ExecuteBuyRequest(SpotRequest):
+    entry_context: EntryContext | None = None
     symbol: str
     usdt_amount: float = Field(..., gt=0)
     confirmed: bool = False
@@ -149,6 +161,8 @@ class PositionSizeRequest(SpotRequest):
 
 
 class GuardRegisterRequest(SpotRequest):
+    entry_audit_id: str | None = None
+    order_id: str | None = None
     symbol: str
     quantity: float = Field(..., gt=0)
     entry_price: float = Field(..., gt=0)
@@ -520,33 +534,44 @@ async def execute_testnet_buy(req: ExecuteBuyRequest) -> Dict[str, Any]:
         symbol = normalize_symbol(req.symbol)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    if _risk_manager.positions.get(symbol, {}).get('status') == 'ACTIVE':
+    if _risk_manager.positions.get(symbol):
         raise HTTPException(status_code=409, detail='يوجد مركز محمي لهذه العملة؛ أُوقف الشراء الإضافي للحفاظ على الحماية.')
-    executor = SpotTestnetExecutor()
+    ledger = TradeLedger()
     try:
+        context = req.entry_context.model_dump(mode='json') if req.entry_context else None
+        audit_id = ledger.capture_entry(symbol, context)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    executor = None
+    filled = False
+    try:
+        executor = SpotTestnetExecutor()
         result = await executor.execute_market_buy(
-            symbol=req.symbol,
-            usdt_amount=req.usdt_amount,
-            confirmed=True,
+            symbol=symbol, usdt_amount=req.usdt_amount, confirmed=True,
         )
+        filled = True
+        result['entry_audit_id'] = audit_id
         try:
-            ledger = TradeLedger()
-            if hasattr(ledger, "record_trade"):
-                ledger.record_trade(
-                    order_id=str(result.get("order_id", "N/A")),
-                    symbol=req.symbol,
-                    side="BUY",
-                    quantity=float(result.get("filled_qty", 0.0)),
-                    price=float(result.get("avg_price", 0.0)),
-                    usdt_amount=float(result.get("cost_usdt", req.usdt_amount)),
-                )
-        except Exception as log_exc:
-            logger.debug(f"تخطي تسجيل الشراء في السجل: {log_exc}")
+            result['ledger_id'] = ledger.record_buy(
+                order_id=str(result['order_id']), symbol=symbol,
+                quantity=float(result['filled_qty']), price=float(result['avg_price']),
+                spent_usdt=float(result['cost_usdt']), entry_audit_id=audit_id,
+            )
+            result['entry_audit_status'] = 'filled'
+        except Exception:
+            logger.error('Filled order could not be bound to entry audit %s', audit_id)
+            result['entry_audit_status'] = 'binding_failed'
         return result
     except Exception as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
+        if not filled:
+            ledger.fail_entry(audit_id)
+        raise HTTPException(status_code=4 * 10**2, detail=str(exc)) from exc
     finally:
-        await executor.close()
+        if executor is not None:
+            try:
+                await executor.close()
+            except Exception:
+                logger.warning("Buy executor cleanup failed")
 
 
 @app.post("/testnet/execute-sell")
@@ -627,8 +652,18 @@ async def get_position_guard_status() -> Dict[str, Any]:
 
 @app.post("/risk/guard/register")
 async def register_guarded_position(req: GuardRegisterRequest) -> Dict[str, Any]:
-    _risk_manager.ensure_started()
     try:
+        bound = req.entry_audit_id is not None or req.order_id is not None
+        ledger = TradeLedger() if bound else None
+        if bound:
+            if not req.entry_audit_id or not req.order_id:
+                raise ValueError('Both entry_audit_id and order_id are required')
+            ledger.validate_guard_binding(
+                entry_audit_id=req.entry_audit_id, order_id=req.order_id,
+                symbol=req.symbol, timeframe=req.timeframe,
+                quantity=req.quantity, entry_price=req.entry_price,
+            )
+        _risk_manager.ensure_started()
         record = _risk_manager.register_position(
             symbol=req.symbol,
             quantity=req.quantity,
@@ -642,7 +677,15 @@ async def register_guarded_position(req: GuardRegisterRequest) -> Dict[str, Any]
             timeframe=req.timeframe,
             strategy_revision=req.strategy_revision,
         )
-        return {"status": "registered", "position": record}
+        audit_status = 'unbound'
+        if ledger is not None:
+            try:
+                ledger.record_protection(req.entry_audit_id, record)
+                audit_status = 'recorded'
+            except Exception:
+                logger.error('Protection registered but audit event failed for %s', req.entry_audit_id)
+                audit_status = 'recording_failed'
+        return {"status": "registered", "position": record, "protection_audit_status": audit_status}
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 

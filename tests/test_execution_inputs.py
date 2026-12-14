@@ -31,3 +31,34 @@ class ExecutionInputTests(unittest.IsolatedAsyncioTestCase):
         executor.exchange.load_markets = AsyncMock(return_value=None)
         with self.assertRaises(ValueError):
             await executor.execute_market_buy('BTC/USDT', 101., confirmed=True)
+
+    async def test_sell_notification_failure_does_not_hide_fill(self):
+        executor = self.executor()
+        executor.exchange.load_markets = AsyncMock()
+        executor.exchange.amount_to_precision = lambda symbol, qty: str(qty)
+        executor.exchange.fetch_ticker = AsyncMock(return_value={'last': 59.1})
+        executor.exchange.create_market_sell_order = AsyncMock(return_value={
+            'id': 'sell-a', 'status': 'closed', 'filled': 2., 'average': 59.2, 'cost': 118.4})
+        executor.notifier = SimpleNamespace(send_text=AsyncMock(side_effect=RuntimeError('mock notification')))
+        result = await executor.execute_market_sell('BTC/USDT', 2., confirmed=True)
+        self.assertEqual(result['avg_price'], 59.2)
+        self.assertEqual(result['received_usdt'], 118.4)
+
+    async def test_unconfirmed_sell_fill_never_uses_requested_quantity(self):
+        executor = self.executor()
+        executor.exchange.load_markets = AsyncMock()
+        executor.exchange.amount_to_precision = lambda symbol, qty: str(qty)
+        executor.exchange.fetch_ticker = AsyncMock(return_value={'last': 59.1})
+        executor.exchange.create_market_sell_order = AsyncMock(return_value={'id': 'unknown', 'filled': 0})
+        with self.assertRaises(RuntimeError):
+            await executor.execute_market_sell('BTC/USDT', 2., confirmed=True)
+
+    async def test_open_partial_sell_requires_reconciliation_before_any_retry(self):
+        executor = self.executor()
+        executor.exchange.load_markets = AsyncMock()
+        executor.exchange.amount_to_precision = lambda symbol, qty: str(qty)
+        executor.exchange.fetch_ticker = AsyncMock(return_value={'last': 59.1})
+        executor.exchange.create_market_sell_order = AsyncMock(return_value={
+            'id': 'open-a', 'status': 'open', 'filled': 1., 'average': 59.2, 'cost': 59.2})
+        with self.assertRaises(RuntimeError):
+            await executor.execute_market_sell('BTC/USDT', 2., confirmed=True)

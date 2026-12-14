@@ -2,12 +2,15 @@ import asyncio
 from datetime import datetime
 import inspect
 import json
+import math
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 import ccxt.async_support as ccxt_async
 
 from core.logger import get_logger
+from execution.guard_metrics import enrich_guard_position, summarize_guard_portfolio
 from execution.testnet_executor import SpotTestnetExecutor
+from execution.guard_close import finalize_guard_close, confirmed_close_snapshot
 
 logger = get_logger("risk_manager")
 
@@ -31,7 +34,10 @@ class AdvancedRiskManager:
         self.guard_enabled: bool = True
         self.positions: Dict[str, Dict[str, Any]] = {}
         self.execution_logs: List[Dict[str, Any]] = []
+        self.last_check_at: Optional[str] = None
         self._task: Optional[asyncio.Task] = None
+        self.ledger = None
+        self._evaluation_lock = asyncio.Lock()
         self._load_state()
 
     def _load_state(self) -> None:
@@ -44,25 +50,32 @@ class AdvancedRiskManager:
                 raw_pos = data.get("positions", {})
                 if isinstance(raw_pos, dict):
                     self.positions = raw_pos
+                    for position in self.positions.values():
+                        if position.get('status') == 'CLOSING' and not position.get('pending_close'):
+                            position['status'] = 'CLOSURE_REVIEW'
                 raw_logs = data.get("execution_logs", [])
                 if isinstance(raw_logs, list):
                     self.execution_logs = raw_logs[-30:]
         except Exception as exc:
             logger.warning(f"تعذر قراءة ملف الصفقات المراقبة: {exc}")
 
-    def _save_state(self) -> None:
+    def _save_state(self) -> bool:
         try:
             payload = {
                 "guard_enabled": self.guard_enabled,
                 "positions": self.positions,
                 "execution_logs": self.execution_logs[-30:],
             }
-            self.storage_file.write_text(
+            temporary = self.storage_file.with_suffix('.tmp')
+            temporary.write_text(
                 json.dumps(payload, ensure_ascii=False, indent=2),
                 encoding="utf-8",
             )
+            temporary.replace(self.storage_file)
+            return True
         except Exception as exc:
             logger.warning(f"تعذر حفظ ملف الصفقات المراقبة: {exc}")
+            return False
 
     @staticmethod
     def _normalize_symbol(symbol: str) -> str:
@@ -145,7 +158,7 @@ class AdvancedRiskManager:
     ) -> Dict[str, Any]:
         """تسجيل صفقة فورية في مراقب الحماية الآلي في الخلفية."""
         sym = self._normalize_symbol(symbol)
-        if self.positions.get(sym, {}).get("status") == "ACTIVE":
+        if sym in self.positions:
             raise ValueError("An active guarded position already exists; protection was preserved.")
         qty = float(quantity)
         entry = float(entry_price)
@@ -167,12 +180,16 @@ class AdvancedRiskManager:
             "quantity": qty,
             "entry_price": round(entry, 8),
             "initial_stop_loss": round(sl, 8),
+            "stop_history": [{'time': datetime.now().isoformat(timespec='seconds'),
+                              'old_stop': None, 'new_stop': round(sl, 8), 'reason': 'INITIAL',
+                              'market_price': entry, 'highest_price': entry}],
             "timeframe": timeframe,
             "strategy_revision": strategy_revision,
             "stop_loss": round(sl, 8),
             "take_profit_1": round(tp1, 8),
             "take_profit_2": round(tp2, 8),
             "highest_price": round(entry, 8),
+            "lowest_price": round(entry, 8),
             "last_price": round(entry, 8),
             "unrealized_pnl_pct": 0.0,
             "break_even_enabled": bool(break_even_enabled),
@@ -189,7 +206,7 @@ class AdvancedRiskManager:
         logger.info(
             f"تم تفعيل مراقب الحماية للصفقة {sym}: دخول={entry} | SL={sl} | TP1={tp1}"
         )
-        return record
+        return enrich_guard_position(record)
 
     def remove_position(self, symbol: str) -> bool:
         sym = self._normalize_symbol(symbol)
@@ -206,12 +223,17 @@ class AdvancedRiskManager:
         return self.guard_enabled
 
     def get_status(self) -> Dict[str, Any]:
+        enriched = [enrich_guard_position(p) for p in self.positions.values()]
+        logs = [confirmed_close_snapshot(log) for log in self.execution_logs]
         return {
             "guard_enabled": self.guard_enabled,
             "is_running": self._task is not None and not self._task.done(),
-            "active_count": len(self.positions),
-            "positions": list(self.positions.values()),
-            "recent_logs": self.execution_logs[-10:],
+            "active_count": len(enriched),
+            "check_interval_sec": self.check_interval_sec,
+            "last_check_at": self.last_check_at,
+            "summary": summarize_guard_portfolio(enriched, logs),
+            "positions": enriched,
+            "recent_logs": logs[-10:],
         }
 
     async def _execute_spot_sell_safe(self, symbol: str, quantity: float) -> Dict[str, Any]:
@@ -238,29 +260,54 @@ class AdvancedRiskManager:
         finally:
             close_fn = getattr(executor, "close", None)
             if callable(close_fn):
-                c_res = close_fn()
-                if inspect.isawaitable(c_res):
-                    await c_res
+                try:
+                    c_res = close_fn()
+                    if inspect.isawaitable(c_res):
+                        await c_res
+                except Exception:
+                    logger.warning('Sell executor cleanup failed; confirmed result retained')
 
         raise RuntimeError("تعذر العثور على دالة البيع في SpotTestnetExecutor")
 
     async def evaluate_once(self) -> None:
+        async with self._evaluation_lock:
+            await self._evaluate_once()
+
+    async def _evaluate_once(self) -> None:
         """فحص دوري واحد لجميع الصفقات المراقبة وتحديث Break-Even / Trailing Stop / Auto-Sell."""
+        self.last_check_at = datetime.now().isoformat(timespec="seconds")
         if not self.guard_enabled or not self.positions:
             return
 
         symbols = list(self.positions.keys())
         exchange = ccxt_async.binance({"enableRateLimit": True})
+        exchange.set_sandbox_mode(True)
         try:
+            tickers_map: Dict[str, Dict[str, Any]] = {}
+            if len(symbols) > 1:
+                try:
+                    fetched = await exchange.fetch_tickers(symbols)
+                    if isinstance(fetched, dict):
+                        tickers_map = fetched
+                except Exception:
+                    tickers_map = {}
+
             for sym in symbols:
                 pos = self.positions.get(sym)
+                if pos and pos.get('pending_close') and pos.get('status') == 'CLOSING':
+                    try:
+                        finalize_guard_close(self, sym, pos)
+                    except Exception:
+                        logger.error('Pending guard close requires bookkeeping or reconciliation: %s', sym)
+                    self._save_state()
+                    continue
                 if not pos or pos.get("status") != "ACTIVE":
                     continue
 
                 try:
-                    ticker = await exchange.fetch_ticker(sym)
+                    ticker = tickers_map.get(sym) or await exchange.fetch_ticker(sym)
                     current_price = float(ticker.get("last") or ticker.get("close") or 0.0)
-                    if current_price <= 0:
+                    if not math.isfinite(current_price) or current_price <= 0:
                         continue
                 except Exception as exc:
                     logger.debug(f"تعذر جلب السعر اللحظي لـ {sym} في المراقب: {exc}")
@@ -269,12 +316,27 @@ class AdvancedRiskManager:
                 entry = float(pos["entry_price"])
                 sl = float(pos["stop_loss"])
                 tp1 = float(pos["take_profit_1"])
+                qty = float(pos["quantity"])
                 highest = max(float(pos.get("highest_price", entry)), current_price)
+                lowest = min(float(pos.get("lowest_price", entry)), current_price)
                 pnl_pct = ((current_price - entry) / entry) * 100.0
+                pnl_usdt = (current_price - entry) * qty
+                bid_p = float(ticker.get("bid") or 0.0)
+                ask_p = float(ticker.get("ask") or 0.0)
+                spread_pct = ((ask_p - bid_p) / ask_p * 100.0) if (ask_p > 0 and bid_p > 0 and ask_p >= bid_p) else 0.0
 
                 pos["last_price"] = round(current_price, 8)
                 pos["highest_price"] = round(highest, 8)
+                pos["lowest_price"] = round(lowest, 8)
                 pos["unrealized_pnl_pct"] = round(pnl_pct, 2)
+                pos["unrealized_pnl_usdt"] = round(pnl_usdt, 2)
+                pos["change_24h_pct"] = round(float(ticker.get("percentage") or 0.0), 2)
+                pos["high_24h"] = round(float(ticker.get("high") or 0.0), 8)
+                pos["low_24h"] = round(float(ticker.get("low") or 0.0), 8)
+                pos["quote_volume_24h"] = round(float(ticker.get("quoteVolume") or 0.0), 2)
+                pos["bid_price"] = round(bid_p, 8)
+                pos["ask_price"] = round(ask_p, 8)
+                pos["spread_pct"] = round(spread_pct, 4)
                 pos["updated_at"] = datetime.now().isoformat(timespec="seconds")
 
                 # 1. تفعيل تأمين نقطة الدخول (Break-Even) عند قطع 50% من المسافة نحو TP1
@@ -283,6 +345,7 @@ class AdvancedRiskManager:
                     if current_price >= half_tp1:
                         be_sl = round(entry * 1.0015, 8)
                         if be_sl > sl:
+                            self._remember_stop(pos, sl, be_sl, 'BREAK_EVEN', current_price, highest)
                             sl = be_sl
                             pos["stop_loss"] = sl
                             pos["break_even_triggered"] = True
@@ -292,42 +355,50 @@ class AdvancedRiskManager:
                 if pos.get("trailing_stop_enabled") and current_price > entry * 1.003:
                     trail_pct = float(pos.get("trailing_stop_pct", 1.2))
                     candidate_trail_sl = round(highest * (1.0 - (trail_pct / 100.0)), 8)
-                    if candidate_trail_sl > sl:
+                    if candidate_trail_sl >= entry * (1 + 15e-4) and candidate_trail_sl > sl:
+                        self._remember_stop(pos, sl, candidate_trail_sl, 'TRAILING', current_price, highest)
                         sl = candidate_trail_sl
                         pos["stop_loss"] = sl
+                        pos['trailing_stop_triggered'] = True
 
                 # 3. التحقق من تحقق وقف الخسارة أو جني الأرباح TP1
                 exit_reason: Optional[str] = None
                 if current_price <= sl:
-                    exit_reason = "TRAILING_SL" if pos.get("break_even_triggered") or sl > float(pos["initial_stop_loss"]) else "STOP_LOSS"
+                    exit_reason = ('TRAILING_SL' if pos.get('trailing_stop_triggered') else
+                                   'BREAK_EVEN_SL' if pos.get('break_even_triggered') else 'STOP_LOSS')
                 elif current_price >= tp1:
                     exit_reason = "TAKE_PROFIT_1"
 
                 if exit_reason:
                     qty = float(pos["quantity"])
+                    pos['status'] = 'CLOSING'
+                    if not self._save_state():
+                        pos['status'] = 'ACTIVE'
+                        continue
                     try:
                         sell_res = await self._execute_spot_sell_safe(sym, qty)
-                        log_entry = {
-                            "symbol": sym,
-                            "reason": exit_reason,
-                            "exit_price": round(current_price, 8),
-                            "entry_price": entry,
-                            "pnl_pct": round(pnl_pct, 2),
-                            "quantity": qty,
-                            "time": datetime.now().isoformat(timespec="seconds"),
-                            "order_result": sell_res,
-                        }
-                        self.execution_logs.append(log_entry)
-                        logger.info(
-                            f"[Position Guard] تم إغلاق {sym} آلياً ({exit_reason}) عند {current_price} | PnL: {pnl_pct:.2f}%"
-                        )
-                        del self.positions[sym]
+                        pos['pending_close'] = {'reason': exit_reason, 'trigger_price': current_price,
+                                                'order_result': sell_res}
+                        if not self._save_state():
+                            raise RuntimeError('Filled order retained in memory; persistent state needs repair')
+                        log_entry = finalize_guard_close(self, sym, pos)
+                        logger.info('Guard close recorded for %s at actual fill %s', sym, log_entry['exit_price'])
                     except Exception as sell_exc:
+                        if not pos.get('pending_close'):
+                            pos['status'] = 'CLOSURE_REVIEW'
                         logger.error(f"فشل الإغلاق الآلي للصفقة {sym}: {sell_exc}")
 
             self._save_state()
         finally:
             await exchange.close()
+
+    @staticmethod
+    def _remember_stop(position, previous, current, reason, market_price, highest):
+        position.setdefault('stop_history', []).append({
+            'time': datetime.now().isoformat(timespec='seconds'),
+            'old_stop': previous, 'new_stop': current, 'reason': reason,
+            'market_price': market_price, 'highest_price': highest,
+        })
 
     async def _run_loop(self) -> None:
         logger.info("تم تشغيل مراقب الصفقات وإدارة المخاطر في الخلفية.")

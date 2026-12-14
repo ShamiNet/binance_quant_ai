@@ -153,14 +153,17 @@ class SpotTestnetExecutor:
         cost_usdt = float(order.get("cost") or (filled_qty * avg_price))
         order_id = str(order.get("id", "N/A"))
 
-        await self.notifier.send_text(
-            f"✅ <b>تم تنفيذ صفقة شراء فوري (Spot Testnet)</b>\n"
-            f"🪙 <b>الزوج:</b> <code>{symbol}</code>\n"
-            f"🆔 <b>رقم الأمر:</b> <code>{order_id}</code>\n"
-            f"📦 <b>الكمية:</b> <code>{filled_qty}</code>\n"
-            f"💵 <b>السعر:</b> <code>{avg_price:.6g}</code> USDT\n"
-            f"💰 <b>التكلفة:</b> <code>{cost_usdt:.2f}</code> USDT"
-        )
+        try:
+            await self.notifier.send_text(
+                f"✅ <b>تم تنفيذ صفقة شراء فوري (Spot Testnet)</b>\n"
+                f"🪙 <b>الزوج:</b> <code>{symbol}</code>\n"
+                f"🆔 <b>رقم الأمر:</b> <code>{order_id}</code>\n"
+                f"📦 <b>الكمية:</b> <code>{filled_qty}</code>\n"
+                f"💵 <b>السعر:</b> <code>{avg_price:.6g}</code> USDT\n"
+                f"💰 <b>التكلفة:</b> <code>{cost_usdt:.2f}</code> USDT"
+            )
+        except Exception:
+            logger.warning("Buy filled; notification delivery failed")
 
         return {
             "status": "filled",
@@ -201,26 +204,37 @@ class SpotTestnetExecutor:
         last_price = float(ticker["last"])
 
         order = await self.exchange.create_market_sell_order(symbol, precise_qty)
-        filled_qty = float(order.get("filled") or precise_qty)
-        avg_price = float(order.get("average") or order.get("price") or last_price)
+        if order.get('status') not in ('closed', 'canceled', 'expired', 'rejected'):
+            raise RuntimeError('Sell order is not terminal; reconcile before retrying')
+        filled_qty = float(order.get('filled') or 0)
+        avg_price = float(order.get('average') or 0)
+        if avg_price <= 0 and filled_qty > 0 and order.get('cost'):
+            avg_price = float(order['cost']) / filled_qty
+        if not all(math.isfinite(value) and value > 0 for value in (filled_qty, avg_price)):
+            raise RuntimeError('Sell submitted but fill is unconfirmed; reconcile before retrying')
         received_usdt = float(order.get("cost") or (filled_qty * avg_price))
         order_id = str(order.get("id", "N/A"))
 
-        await self.notifier.send_text(
-            f"🟠 <b>تم تنفيذ صفقة بيع فوري عبر API (Spot Testnet)</b>\n"
-            f"🪙 <b>الزوج:</b> <code>{symbol}</code>\n"
-            f"🆔 <b>رقم الأمر:</b> <code>{order_id}</code>\n"
-            f"📦 <b>الكمية المباعة:</b> <code>{filled_qty}</code>\n"
-            f"💵 <b>السعر:</b> <code>{avg_price:.6g}</code> USDT\n"
-            f"💰 <b>العائد:</b> <code>{received_usdt:.2f}</code> USDT"
-        )
+        try:
+            await self.notifier.send_text(
+                f"🟠 <b>تم تنفيذ صفقة بيع فوري عبر API (Spot Testnet)</b>\n"
+                f"🪙 <b>الزوج:</b> <code>{symbol}</code>\n"
+                f"🆔 <b>رقم الأمر:</b> <code>{order_id}</code>\n"
+                f"📦 <b>الكمية المباعة:</b> <code>{filled_qty}</code>\n"
+                f"💵 <b>السعر:</b> <code>{avg_price:.6g}</code> USDT\n"
+                f"💰 <b>العائد:</b> <code>{received_usdt:.2f}</code> USDT"
+            )
+        except Exception:
+            logger.warning('Sell filled; notification delivery failed')
 
         return {
             "status": "executed",
+            "exchange_status": order['status'],
             "side": "SELL",
             "order_id": order_id,
             "symbol": symbol,
             "filled_qty": filled_qty,
             "avg_price": avg_price,
-            "received_usdt": round(received_usdt, 2),
+            "received_usdt": received_usdt,
+            "fees": order.get('fees') or ([order['fee']] if order.get('fee') else []),
         }

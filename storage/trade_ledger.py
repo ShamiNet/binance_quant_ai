@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import sqlite3
+from contextlib import contextmanager
+from storage.entry_audit import EntryAuditMixin, init_audits
+from storage.guard_closures import GuardClosureMixin, init_guard_closures
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -8,17 +11,22 @@ from typing import Any
 from config.settings import settings
 
 
-class TradeLedger:
+class TradeLedger(EntryAuditMixin, GuardClosureMixin):
     """سجل الصفقات المنفذة لحساب متوسط التكلفة وصافي الأرباح والخسائر المحققة (PnL)."""
 
     def __init__(self, db_path: Path | None = None) -> None:
         self.db_path = db_path or (settings.base_dir / "quant_signals.db")
         self._init_table()
 
-    def _connect(self) -> sqlite3.Connection:
+    @contextmanager
+    def _connect(self):
         conn = sqlite3.connect(self.db_path)
         conn.row_factory = sqlite3.Row
-        return conn
+        try:
+            with conn:
+                yield conn
+        finally:
+            conn.close()
 
     def _init_table(self) -> None:
         with self._connect() as conn:
@@ -38,6 +46,8 @@ class TradeLedger:
                 )
                 """
             )
+            init_audits(conn)
+            init_guard_closures(conn)
             conn.commit()
 
     def _get_open_cost_basis(self, conn: sqlite3.Connection, symbol: str) -> tuple[float, float]:
@@ -71,10 +81,11 @@ class TradeLedger:
         quantity: float,
         price: float,
         spent_usdt: float,
-    ) -> None:
+        entry_audit_id: str | None = None,
+    ) -> int:
         now_iso = datetime.now(timezone.utc).isoformat()
         with self._connect() as conn:
-            conn.execute(
+            cursor = conn.execute(
                 """
                 INSERT INTO executed_trades
                 (order_id, symbol, side, quantity, price, usdt_amount, realized_pnl_usdt, realized_pnl_pct, timestamp_utc)
@@ -82,7 +93,11 @@ class TradeLedger:
                 """,
                 (order_id, symbol.upper(), quantity, price, spent_usdt, now_iso),
             )
+            trade_id = int(cursor.lastrowid)
+            if entry_audit_id is not None:
+                self._bind_entry(conn, entry_audit_id, trade_id, order_id, symbol.upper())
             conn.commit()
+            return trade_id
 
     def record_sell(
         self,
@@ -123,6 +138,8 @@ class TradeLedger:
                 (limit,),
             ).fetchall()
 
+            audits = {int(row["id"]): self._entry_for_trade(conn, int(row["id"])) for row in rows}
+            closures = {int(row['id']): self._guard_close_for_trade(conn, int(row['id'])) for row in rows}
             stats_row = conn.execute(
                 """
                 SELECT
@@ -141,6 +158,8 @@ class TradeLedger:
         trades = [
             {
                 "id": int(r["id"]),
+                "entry_audit": audits[int(r["id"])],
+                "guard_close": closures[int(r['id'])],
                 "order_id": r["order_id"],
                 "symbol": r["symbol"],
                 "side": r["side"],

@@ -18,3 +18,10 @@ catboost_info/
 /state/
 
 /deployment/backups/
+/work/guard-close-fix/
+/work/
+*.dpapi
+.env.*
+*.pem
+*.key
+*.pfx
