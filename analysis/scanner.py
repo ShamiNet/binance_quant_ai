@@ -11,6 +11,7 @@ import pandas as pd
 from ai.predictor import SpotAIPredictor
 from analysis.indicators import add_technical_indicators
 from analysis.quant_filters import QuantExpertFilters
+from analysis.decision_contract import fresh_closed_frame, passes_mtf
 from core.logger import get_logger
 from strategy.resolver import resolve_strategy, protection_levels
 from data.binance_client import BinanceDataClient
@@ -177,6 +178,21 @@ class SpotMarketScanner:
             strategy_revision=params["revision"],
         )
 
+    async def _verify_mtf(self, signal: SpotSignal, df: pd.DataFrame) -> SpotSignal | None:
+        frames = {}
+        for tf in ("1m", "15m", "1h", "4h"):
+            try:
+                raw = df if tf == signal.timeframe else await self.client.fetch_historical_ohlcv(
+                    symbol=signal.symbol, timeframe=tf, limit=65)
+                frames[tf] = fresh_closed_frame(raw, tf)
+            except Exception as exc:
+                logger.debug("MTF %s %s unavailable: %s", signal.symbol, tf, exc)
+        consensus = self.expert_filters.evaluate_mtf_consensus(frames)
+        if not passes_mtf(consensus, 35.0):
+            return None
+        return replace(signal, reasons=signal.reasons + [
+            f"إجماع الفريمات: {consensus['mtf_consensus_pct']:.1f}%"])
+
     async def _verify_order_book_liquidity(
         self,
         exchange: Any,
@@ -250,6 +266,8 @@ class SpotMarketScanner:
                         df=df,
                         btc_df=btc_df,
                     )
+                    if signal is not None:
+                        signal = await self._verify_mtf(signal, df)
                     if signal is not None:
                         verified_signal = await self._verify_order_book_liquidity(
                             exchange=ob_exchange,
