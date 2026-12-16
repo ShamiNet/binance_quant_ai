@@ -5,6 +5,7 @@ import math
 import sqlite3
 from contextlib import closing
 from datetime import datetime, timezone
+from analysis.decision_contract import valid_mtf, passes_mtf
 
 
 def now():
@@ -228,12 +229,11 @@ class PaperTrial:
             check('advisory', 'تأكيد المستشار', action == 'BUY_NOW', action_reason, action_reason),
         ]
         consensus = filters.get('mtf_consensus') or {}
-        mtf = consensus.get('mtf_consensus_pct')
-        complete = consensus.get('complete') is True
-        valid = isinstance(mtf, (int, float)) and not isinstance(mtf, bool) and math.isfinite(mtf) and 0 <= mtf <= 100
-        checks.append(check('mtf', 'إجماع الفريمات', complete and valid and mtf >= 52.,
+        valid = valid_mtf(consensus)
+        mtf = consensus.get('mtf_consensus_pct') if valid else None
+        checks.append(check('mtf', 'إجماع الفريمات', passes_mtf(consensus, 52.),
                             'بلغ شرط المستشار 52%',
-                            f'{display_number(mtf, 1)}%؛ أقل من شرط المستشار 52%' if complete and valid
+                            f'{display_number(mtf, 1)}%؛ أقل من شرط المستشار 52%' if valid
                             else 'بيانات إجماع الفريمات ناقصة أو غير صالحة'))
         ready = all(item['passed'] for item in checks)
         # Proximity alone is not a useful alert while the base quality gates fail.
