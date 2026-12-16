@@ -9,13 +9,18 @@ from unittest.mock import AsyncMock, patch
 from fastapi import HTTPException
 from ai import learning_assistant as assistant
 from api import assistant_routes as routes
+from storage.assistant_conversations import ConversationStore
 
 
 class AssistantTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
+        assistant._SEARCH_COOLDOWN.clear()
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.settings = assistant.GeminiSettings(Path(self.tmp.name) / 'state/key.json')
+        self.store_patch = patch.object(routes, '_conversations', ConversationStore(Path(self.tmp.name) / 'chats.db'))
+        self.store_patch.start()
+        self.addCleanup(self.store_patch.stop)
         self.environment = patch.dict(os.environ, {'GEMINI_API_KEY': '', 'GEMINI_MODEL': assistant.DEFAULT_MODEL})
         self.environment.start()
         self.addCleanup(self.environment.stop)
@@ -75,7 +80,10 @@ class AssistantTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_request_has_search_and_readonly_guide_but_no_key_in_prompt(self):
         self.settings.write('private-test-key', assistant.DEFAULT_MODEL)
-        with patch.object(assistant, 'google_request', new_callable=AsyncMock, return_value=self.payload()) as google:
+        payload = self.payload()
+        payload['candidates'][0]['groundingMetadata'] = {'webSearchQueries': ['تعليم'],
+            'groundingChunks': [{'web': {'uri': 'https://example.org/source', 'title': 'Source'}}]}
+        with patch.object(assistant, 'google_request', new_callable=AsyncMock, return_value=payload) as google:
             await assistant.answer(self.settings, 'ما الانزلاق؟', [], {'screen': 'تجربة'}, True)
         args = google.call_args.args
         self.assertEqual(args[0], 'private-test-key')

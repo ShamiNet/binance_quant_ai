@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timezone
 import inspect
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -548,7 +548,7 @@ class CoinInspector:
             "continuity_status": continuity_status,
             "continuity_label": continuity_label,
             "confirm_ticks": confirm_ticks,
-            "updated_at": datetime.now().strftime("%H:%M:%S"),
+            "updated_at": datetime.now(timezone.utc).isoformat(),
         }
         self._LAST_ADVISORY_STATE[state_key] = advisory_payload
         return advisory_payload

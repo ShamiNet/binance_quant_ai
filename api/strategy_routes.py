@@ -1,7 +1,7 @@
 """Read approved parameters; authenticated, version-checked explicit approval."""
 import os
 import secrets
-from fastapi import APIRouter, Depends, Header, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from backtest.history import TIMEFRAMES
 from storage.strategy_store import RevisionConflict
 from strategy.parameters import StrategyApproval, normalize_symbol
@@ -14,7 +14,9 @@ def get_store():
     return strategy_store()
 
 
-def verify_strategy_token(x_strategy_token: str | None = Header(default=None)):
+def verify_strategy_token(request: Request, x_strategy_token: str | None = Header(default=None)):
+    if getattr(request.state, 'web_owner', False):
+        return
     expected = os.getenv('STRATEGY_ADMIN_TOKEN', '').strip()
     if len(expected) < 32:
         raise HTTPException(status_code=503, detail='Strategy approval is disabled: configure the admin token.')

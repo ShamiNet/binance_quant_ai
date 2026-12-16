@@ -9,8 +9,11 @@ from api.backtest_routes import router as backtest_router
 from api.swing_routes import router as swing_router
 from api.strategy_routes import router as strategy_router
 from api.authentication import ApiAuthentication
+from api.web_sessions import router as web_auth_router
 from api.request_types import SpotRequest
 from api.entry_context import EntryContext
+from api.paper_five_routes import router as paper_five_router, start as start_paper_five, stop as stop_paper_five
+from api.binance_account_routes import router as binance_account_router
 from api.assistant_routes import router as assistant_router
 from api.paper_trial_routes import router as paper_trial_router, start as start_paper_trial, stop as stop_paper_trial
 from api.walk_forward_routes import router as walk_forward_router
@@ -54,11 +57,14 @@ app.add_middleware(
     allow_headers=["*"],
 )
 app.add_middleware(ApiAuthentication)
+app.include_router(web_auth_router)
 app.include_router(backtest_router)
 app.include_router(swing_router)
 app.include_router(strategy_router)
 app.include_router(walk_forward_router)
 app.include_router(model_audit_router)
+app.include_router(paper_five_router)
+app.include_router(binance_account_router)
 app.include_router(assistant_router)
 app.include_router(paper_trial_router)
 
@@ -101,11 +107,13 @@ async def _on_startup() -> None:
     _risk_manager.ensure_started()
     _telegram_bot.ensure_started()
     start_paper_trial()
+    start_paper_five()
 
 
 @app.on_event('shutdown')
 async def _stop_paper_trial() -> None:
     await stop_paper_trial()
+    await stop_paper_five()
 
 def _get_cached_predictor(timeframe: str) -> SpotAIPredictor:
     tf = "1m" if timeframe in {"1s", "5s", "15s", "30s"} else timeframe
