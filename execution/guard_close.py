@@ -2,6 +2,7 @@
 import math
 from datetime import datetime, timezone
 from storage.trade_ledger import TradeLedger
+from execution.costs import close_cost_basis
 
 
 def confirmed_close_snapshot(log):
@@ -15,18 +16,19 @@ def confirmed_close_snapshot(log):
             return dict(log)
         if result.get('status') not in ('executed', 'filled', 'FILLED') or result.get('side') != 'SELL':
             return dict(log)
-        pnl = proceeds - entry * quantity
+        cost, basis, verified = close_cost_basis(log, quantity)
+        pnl = proceeds - cost
         return dict(log, trigger_price=log.get('trigger_price', log.get('exit_price')),
                     exit_price=price, quantity=quantity, pnl_usdt=round(pnl, 2),
-                    pnl_pct=round(pnl / (entry * quantity) * 1e2, 2),
+                    pnl_pct=round(pnl / cost * 1e2, 2), net_pnl_usdt=round(pnl, 8) if verified else None,
                     highest_price=log.get('highest_price'), stop_history=log.get('stop_history'),
                     evidence_source=log.get('evidence_source', 'legacy_execution_result'),
-                    pnl_basis='guard_entry_before_fees')
+                    pnl_basis=basis)
     except (TypeError, ValueError, KeyError):
         return dict(log)
 
 
-def finalize_guard_close(manager, symbol, position):
+def finalize_guard_close(manager, symbol, position, ledger=None):
     result = position['pending_close']['order_result']
     quantity = float(result.get('filled_qty') or 0)
     price = float(result.get('avg_price') or 0)
@@ -44,11 +46,13 @@ def finalize_guard_close(manager, symbol, position):
                     stop_loss=position['stop_loss'],
                     initial_stop_loss=position['initial_stop_loss'],
                     timeframe=position.get('timeframe'),
+                    entry_unit_cost_usdt=position.get('entry_unit_cost_usdt'),
+                    entry_cost_verified=position.get('entry_cost_verified', False),
                     stop_history=position.get('stop_history', []),
                     market_source='spot_testnet',
                     evidence_source='guard_snapshot',
                     time=datetime.now(timezone.utc).isoformat())
-    ledger = manager.ledger if manager.ledger is not None else TradeLedger()
+    ledger = ledger if ledger is not None else manager.ledger if manager.ledger is not None else TradeLedger()
     saved = ledger.record_guard_close(snapshot)
     if not any(row.get('order_result', {}).get('order_id') == result.get('order_id')
                and row.get('symbol') == symbol for row in manager.execution_logs):
@@ -58,6 +62,7 @@ def finalize_guard_close(manager, symbol, position):
         position['quantity'] = remainder
         position['status'] = 'ACTIVE'
         position.pop('pending_close', None)
+        position.pop('close_request', None)
     else:
         del manager.positions[symbol]
     return saved

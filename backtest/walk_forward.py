@@ -4,7 +4,7 @@ from ai.walk_forward_model import fit_fold_model
 from ai.temporal_validation import validate_training_history
 from backtest.walk_forward_plan import plan_folds
 from backtest.selection import select_params, simulate_segment
-from backtest.metrics import PERCENT, equity_metrics, profit_factor
+from backtest.metrics import PERCENT, equity_metrics, profit_factor, performance_summary
 
 
 def run_walk_forward(df, btc_df, symbol, timeframe, spec):
@@ -41,6 +41,7 @@ def run_walk_forward(df, btc_df, symbol, timeframe, spec):
                 net_profit_usdt=round(profit, 2), net_profit_pct=round(profit / spec.initial_capital * PERCENT, 2),
                 total_trades=len(trades), max_drawdown_pct=drawdown, sharpe_ratio=sharpe,
                 profit_factor=profit_factor(trades), equity_curve=curve,
+                performance_summary=performance_summary(trades, curve, timeframe),
                 metric_basis='annualized_bar_equity', slippage_bps=spec.slippage_bps,
                 unused_tail_bars=len(df) - folds[-1].test_end,
                 position_policy='liquidate_at_fold_boundary',

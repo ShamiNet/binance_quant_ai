@@ -1,4 +1,7 @@
 import asyncio
+import copy
+from uuid import uuid4
+from execution.costs import FEE, SLIPPAGE
 from datetime import datetime
 import inspect
 import json
@@ -97,36 +100,28 @@ class AdvancedRiskManager:
         - recommended_usdt = risk_usdt / نسبة مسافة وقف الخسارة
         """
         sym = self._normalize_symbol(symbol)
-        balance = max(float(account_balance_usdt), 0.0)
-        entry = float(entry_price)
-        sl = float(stop_loss)
-        clamped_risk = min(max(float(risk_pct), 0.25), 10.0)
-
-        if entry <= 0:
-            raise ValueError("سعر الدخول يجب أن يكون أكبر من الصفر")
-
-        if sl <= 0 or sl >= entry:
-            sl = round(entry * 0.985, 8)
+        balance, entry, sl, clamped_risk, allocation = map(float, (
+            account_balance_usdt, entry_price, stop_loss, risk_pct, max_allocation_pct))
+        if not all(math.isfinite(v) for v in (balance, entry, sl, clamped_risk, allocation)):
+            raise ValueError("Non-finite position sizing input")
+        if balance <= 0 or not 0 < sl < entry:
+            raise ValueError("Invalid balance, entry or stop loss")
+        if not 0 < clamped_risk <= 10 or not 0 < allocation <= 100:
+            raise ValueError("Invalid risk or allocation percentage")
 
         stop_distance = entry - sl
-        stop_distance_pct = (stop_distance / entry) * 100.0
-        risk_usdt = balance * (clamped_risk / 100.0)
-
-        raw_position_usdt = (
-            risk_usdt / (stop_distance / entry)
-            if stop_distance > 0
-            else balance * 0.05
-        )
-        max_allowed_usdt = balance * (max_allocation_pct / 100.0)
-        recommended_usdt = min(raw_position_usdt, max_allowed_usdt)
-
-        # الحد الأدنى لباينانس Spot عادة ~10-12 USDT
-        if balance >= 12.0 and recommended_usdt < 12.0:
-            recommended_usdt = min(12.0, balance)
-
-        recommended_usdt = round(max(recommended_usdt, 0.0), 2)
-        recommended_qty = round(recommended_usdt / entry, 6) if entry > 0 else 0.0
-        actual_risk_usdt = round(recommended_qty * stop_distance, 2)
+        stop_distance_pct = stop_distance / entry * 100.0
+        risk_usdt = balance * clamped_risk / 100.0
+        unit_cost = entry * (1 + SLIPPAGE) * (1 + FEE)
+        unit_loss = unit_cost - sl * (1 - SLIPPAGE) * (1 - FEE)
+        cap = entry * min(risk_usdt / unit_loss, balance * allocation / 100 / unit_cost)
+        if cap < 12.0:
+            raise ValueError("Safe allocation below minimum order size (12 USDT)")
+        recommended_qty = math.floor(cap / entry * 1_000_000) / 1_000_000
+        recommended_usdt = recommended_qty * entry
+        if recommended_usdt < 12.0 or recommended_usdt > cap or recommended_qty * unit_loss > risk_usdt:
+            raise ValueError("Rounded quantity violates order or risk limits")
+        actual_risk_usdt = recommended_qty * unit_loss
 
         return {
             "symbol": sym,
@@ -155,6 +150,10 @@ class AdvancedRiskManager:
         trailing_stop_pct: float = 1.2,
         timeframe: str | None = None,
         strategy_revision: int = 0,
+        entry_audit_id: str | None = None,
+        order_id: str | None = None,
+        entry_cost_usdt: float | None = None,
+        entry_cost_verified: bool = False,
     ) -> Dict[str, Any]:
         """تسجيل صفقة فورية في مراقب الحماية الآلي في الخلفية."""
         sym = self._normalize_symbol(symbol)
@@ -165,15 +164,25 @@ class AdvancedRiskManager:
         sl = float(stop_loss)
         tp1 = float(take_profit_1)
 
+        if not all(math.isfinite(v) for v in (qty, entry, sl, tp1, float(trailing_stop_pct))):
+            raise ValueError("Non-finite guard position input")
+        if take_profit_2 is not None and not math.isfinite(float(take_profit_2)):
+            raise ValueError("Non-finite second target")
         if qty <= 0 or entry <= 0:
             raise ValueError("الكمية وسعر الدخول يجب أن يكونا أكبر من الصفر")
+        unit_cost = None if entry_cost_usdt is None else float(entry_cost_usdt) / qty
+        if unit_cost is not None and (not math.isfinite(unit_cost) or unit_cost <= 0):
+            raise ValueError('Invalid persisted entry cost')
+        if entry_cost_verified and unit_cost is None:
+            raise ValueError('Verified entry requires a cost basis')
 
-        if sl <= 0 or sl >= entry:
-            sl = round(entry * 0.985, 8)
-        if tp1 <= entry:
-            tp1 = round(entry * 1.025, 8)
-
-        tp2 = float(take_profit_2) if (take_profit_2 and take_profit_2 > tp1) else round(entry + (tp1 - entry) * 1.6, 8)
+        if not 0 < sl < entry < tp1:
+            raise ValueError("Guard requires stop loss below entry and target above entry")
+        tp2 = float(take_profit_2) if take_profit_2 is not None else round(entry + (tp1 - entry) * 1.6, 8)
+        if not math.isfinite(tp2) or not tp2 > tp1:
+            raise ValueError("Second target must exceed first target")
+        if not 0 < round(sl, 8) < round(entry, 8) < round(tp1, 8) < round(tp2, 8):
+            raise ValueError("Guard price levels collapse at storage precision")
 
         record: Dict[str, Any] = {
             "symbol": sym,
@@ -185,6 +194,10 @@ class AdvancedRiskManager:
                               'market_price': entry, 'highest_price': entry}],
             "timeframe": timeframe,
             "strategy_revision": strategy_revision,
+            "entry_audit_id": entry_audit_id,
+            "order_id": order_id,
+            "entry_unit_cost_usdt": unit_cost,
+            "entry_cost_verified": bool(entry_cost_verified),
             "stop_loss": round(sl, 8),
             "take_profit_1": round(tp1, 8),
             "take_profit_2": round(tp2, 8),
@@ -202,7 +215,9 @@ class AdvancedRiskManager:
         }
 
         self.positions[sym] = record
-        self._save_state()
+        if not self._save_state():
+            self.positions.pop(sym, None)
+            raise RuntimeError("Guard registration could not be persisted")
         logger.info(
             f"تم تفعيل مراقب الحماية للصفقة {sym}: دخول={entry} | SL={sl} | TP1={tp1}"
         )
@@ -211,8 +226,13 @@ class AdvancedRiskManager:
     def remove_position(self, symbol: str) -> bool:
         sym = self._normalize_symbol(symbol)
         if sym in self.positions:
+            if self.positions[sym].get('status')!='ACTIVE' or self.positions[sym].get('close_request'):
+                raise ValueError('Closing position must be reconciled before removing protection')
+            original=self.positions[sym]
             del self.positions[sym]
-            self._save_state()
+            if not self._save_state():
+                self.positions[sym]=original
+                raise RuntimeError('Guard removal could not be persisted')
             logger.info(f"تمت إزالة {sym} من مراقب الصفقات")
             return True
         return False
@@ -236,7 +256,7 @@ class AdvancedRiskManager:
             "recent_logs": logs[-10:],
         }
 
-    async def _execute_spot_sell_safe(self, symbol: str, quantity: float) -> Dict[str, Any]:
+    async def _execute_spot_sell_safe(self, symbol: str, quantity: float, client_order_id=None) -> Dict[str, Any]:
         """استدعاء آمن لمنفذ البيع الفوري على Testnet سواء كان متزامناً أو غير متزامن."""
         executor = SpotTestnetExecutor()
         try:
@@ -252,6 +272,11 @@ class AdvancedRiskManager:
                     kwargs["quantity"] = quantity
                 if "confirmed" in sig.parameters:
                     kwargs["confirmed"] = True
+                if client_order_id is not None:
+                    if 'client_order_id' not in sig.parameters and not any(
+                            p.kind == p.VAR_KEYWORD for p in sig.parameters.values()):
+                        raise RuntimeError('Sell transport cannot preserve order identity')
+                    kwargs['client_order_id'] = client_order_id
 
                 res = fn(**kwargs) if kwargs else fn(symbol, quantity)
                 if inspect.isawaitable(res):
@@ -268,6 +293,53 @@ class AdvancedRiskManager:
                     logger.warning('Sell executor cleanup failed; confirmed result retained')
 
         raise RuntimeError("تعذر العثور على دالة البيع في SpotTestnetExecutor")
+
+    async def reconcile_close(self, symbol):
+        """Query a persisted closing order only; never submit or cancel a sale."""
+        async with self._evaluation_lock:
+            symbol = self._normalize_symbol(symbol)
+            position = self.positions.get(symbol)
+            if position is None:
+                return {'status': 'already_resolved'}
+            if position.get('status') not in ('CLOSING', 'CLOSURE_REVIEW'):
+                raise ValueError('Position is not awaiting reconciliation')
+            request = position.get('close_request')
+            if request and request.get('manual_request_id'):
+                raise ValueError('Use manual sale reconciliation for this order')
+            if not position.get('pending_close'):
+                if not request:
+                    raise ValueError('Legacy closing order has no persisted identity; manual review required')
+                executor = SpotTestnetExecutor()
+                try:
+                    result = await executor.lookup_sell(symbol, request['client_order_id'])
+                finally:
+                    try:
+                        await executor.close()
+                    except Exception:
+                        logger.warning('Sell query cleanup failed')
+                if result['status'] == 'confirmed_empty':
+                    original = copy.deepcopy(position)
+                    position['status'] = 'ACTIVE'
+                    position.pop('close_request', None)
+                    if not self._save_state():
+                        self.positions[symbol] = original
+                        raise RuntimeError('Empty sell reconciliation could not be persisted')
+                    return {'status': 'confirmed_empty'}
+                position['pending_close'] = dict(reason=request['reason'], trigger_price=request['trigger_price'],
+                                                 order_result=result)
+            position['status'] = 'CLOSING'
+            if not self._save_state():
+                raise RuntimeError('Sell evidence could not be persisted')
+            original = copy.deepcopy(position)
+            try:
+                closed = finalize_guard_close(self, symbol, position)
+                if not self._save_state():
+                    raise RuntimeError('Sell reconciliation state could not be persisted')
+            except BaseException:
+                self.positions[symbol] = original
+                raise
+            return dict(status='resolved', order_id=closed['order_result']['order_id'],
+                        remaining_quantity=self.positions.get(symbol, {}).get('quantity', 0.))
 
     async def evaluate_once(self) -> None:
         async with self._evaluation_lock:
@@ -294,12 +366,17 @@ class AdvancedRiskManager:
 
             for sym in symbols:
                 pos = self.positions.get(sym)
+                if pos and (pos.get('close_request') or {}).get('manual_request_id'):
+                    continue  # Durable manual-sale journal owns completion/reconciliation.
                 if pos and pos.get('pending_close') and pos.get('status') == 'CLOSING':
+                    original = copy.deepcopy(pos)
                     try:
                         finalize_guard_close(self, sym, pos)
+                        if not self._save_state():
+                            raise RuntimeError('Close state persistence failed')
                     except Exception:
+                        self.positions[sym] = original
                         logger.error('Pending guard close requires bookkeeping or reconciliation: %s', sym)
-                    self._save_state()
                     continue
                 if not pos or pos.get("status") != "ACTIVE":
                     continue
@@ -343,8 +420,8 @@ class AdvancedRiskManager:
                 if pos.get("break_even_enabled") and not pos.get("break_even_triggered"):
                     half_tp1 = entry + ((tp1 - entry) * 0.5)
                     if current_price >= half_tp1:
-                        be_sl = round(entry * 1.0015, 8)
-                        if be_sl > sl:
+                        be_sl = self._estimated_break_even(entry, pos.get('entry_unit_cost_usdt'))
+                        if sl < be_sl < current_price:
                             self._remember_stop(pos, sl, be_sl, 'BREAK_EVEN', current_price, highest)
                             sl = be_sl
                             pos["stop_loss"] = sl
@@ -355,7 +432,7 @@ class AdvancedRiskManager:
                 if pos.get("trailing_stop_enabled") and current_price > entry * 1.003:
                     trail_pct = float(pos.get("trailing_stop_pct", 1.2))
                     candidate_trail_sl = round(highest * (1.0 - (trail_pct / 100.0)), 8)
-                    if candidate_trail_sl >= entry * (1 + 15e-4) and candidate_trail_sl > sl:
+                    if candidate_trail_sl >= self._estimated_break_even(entry, pos.get('entry_unit_cost_usdt')) and sl < candidate_trail_sl < current_price:
                         self._remember_stop(pos, sl, candidate_trail_sl, 'TRAILING', current_price, highest)
                         sl = candidate_trail_sl
                         pos["stop_loss"] = sl
@@ -372,16 +449,26 @@ class AdvancedRiskManager:
                 if exit_reason:
                     qty = float(pos["quantity"])
                     pos['status'] = 'CLOSING'
+                    pos['close_request'] = dict(client_order_id='ers'+uuid4().hex,
+                                                reason=exit_reason, trigger_price=current_price, quantity=qty)
                     if not self._save_state():
                         pos['status'] = 'ACTIVE'
                         continue
                     try:
-                        sell_res = await self._execute_spot_sell_safe(sym, qty)
+                        sell_res = await self._execute_spot_sell_safe(sym, qty, pos['close_request']['client_order_id'])
                         pos['pending_close'] = {'reason': exit_reason, 'trigger_price': current_price,
                                                 'order_result': sell_res}
                         if not self._save_state():
                             raise RuntimeError('Filled order retained in memory; persistent state needs repair')
-                        log_entry = finalize_guard_close(self, sym, pos)
+                        before_close = copy.deepcopy(pos)
+                        try:
+                            log_entry = finalize_guard_close(self, sym, pos)
+                            if not self._save_state():
+                                raise RuntimeError('Final close state persistence failed')
+                        except BaseException:
+                            self.positions[sym] = before_close
+                            pos = before_close
+                            raise
                         logger.info('Guard close recorded for %s at actual fill %s', sym, log_entry['exit_price'])
                     except Exception as sell_exc:
                         if not pos.get('pending_close'):
@@ -391,6 +478,16 @@ class AdvancedRiskManager:
             self._save_state()
         finally:
             await exchange.close()
+
+    @staticmethod
+    def _estimated_break_even(entry: float, entry_unit_cost=None) -> float:
+        # Entry is the actual fill; do not charge entry slippage twice.
+        fee = FEE
+        exit_slippage = SLIPPAGE
+        cost = float(entry_unit_cost) if entry_unit_cost is not None else entry * (1 + fee)
+        if not math.isfinite(cost) or cost <= 0:
+            raise ValueError('Invalid entry cost basis')
+        return math.ceil(cost / ((1 - fee) * (1 - exit_slippage)) * 1e8) / 1e8
 
     @staticmethod
     def _remember_stop(position, previous, current, reason, market_price, highest):

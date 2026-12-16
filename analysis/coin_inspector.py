@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timezone
 import inspect
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -9,6 +9,7 @@ import pandas as pd
 import ai.features as ai_features
 from ai.predictor import SpotAIPredictor
 from analysis.quant_filters import QuantExpertFilters
+from analysis.decision_contract import valid_mtf, fresh_closed_frame
 from config.settings import Settings
 from core.logger import get_logger
 from strategy.resolver import resolve_strategy, protection_levels
@@ -99,7 +100,7 @@ class CoinInspector:
         self,
         symbol: str,
         timeframe: str,
-        limit: int = 160,
+        limit: int = 300,
         since: Optional[int] = None,
     ) -> Any:
         candidate_methods = [
@@ -156,14 +157,32 @@ class CoinInspector:
             await temp_exchange.close()
 
     @staticmethod
-    def _to_ohlcv_df(raw: Any) -> pd.DataFrame:
+    def _normalize_ts_series(series: pd.Series) -> pd.Series:
+        ts = pd.to_numeric(series, errors="coerce").fillna(0).astype("int64")
+        if len(ts) == 0:
+            return ts
+        med = int(ts.abs().median())
+        if med == 0:
+            return ts
+        if med < 10**11:
+            return ts * 10**3
+        if med > 10**17:
+            return ts // 10**6
+        if med > 10**14:
+            return ts // 10**3
+        return ts
+
+    @classmethod
+    def _to_ohlcv_df(cls, raw: Any) -> pd.DataFrame:
         if isinstance(raw, pd.DataFrame):
             df = raw.copy()
             if "timestamp" not in df.columns:
                 if isinstance(df.index, pd.DatetimeIndex):
-                    df["timestamp"] = (df.index.astype("int64") // 10**6)
+                    idx_utc = df.index.tz_localize("UTC") if df.index.tz is None else df.index.tz_convert("UTC")
+                    df["timestamp"] = idx_utc.as_unit("ms").asi8
                 else:
-                    df["timestamp"] = np.arange(len(df)) * 60000
+                    df["timestamp"] = np.arange(len(df), dtype="int64") * 60000
+            df["timestamp"] = cls._normalize_ts_series(df["timestamp"])
             return df.reset_index(drop=True)
 
         if not raw:
@@ -171,9 +190,12 @@ class CoinInspector:
 
         cols = ["timestamp", "open", "high", "low", "close", "volume"]
         rows = [r[:6] for r in raw if len(r) >= 6]
-        return pd.DataFrame(rows, columns=cols)
+        df = pd.DataFrame(rows, columns=cols)
+        if len(df) > 0:
+            df["timestamp"] = cls._normalize_ts_series(df["timestamp"])
+        return df
 
-    async def _fetch_ohlcv_df(self, symbol: str, timeframe: str, limit: int = 160) -> pd.DataFrame:
+    async def _fetch_ohlcv_df(self, symbol: str, timeframe: str, limit: int = 300) -> pd.DataFrame:
         if timeframe in self.SECOND_TIMEFRAMES:
             raw_1_obj = await self._raw_fetch_ohlcv(symbol=symbol, timeframe="1s", limit=1000)
             df_1 = self._to_ohlcv_df(raw_1_obj)
@@ -200,7 +222,7 @@ class CoinInspector:
 
             if timeframe == "1s":
                 resampled = df_1s[["open", "high", "low", "close", "volume"]].tail(limit).copy()
-                resampled["timestamp"] = (resampled.index.astype("int64") // 10**6)
+                resampled["timestamp"] = resampled.index.as_unit("ms").asi8
                 return resampled.reset_index(drop=True)
 
             rule = self.SECOND_TIMEFRAMES[timeframe]
@@ -217,7 +239,7 @@ class CoinInspector:
                 )
                 .dropna()
             )
-            resampled["timestamp"] = (resampled.index.astype("int64") // 10**6)
+            resampled["timestamp"] = resampled.index.as_unit("ms").asi8
             return resampled.tail(limit).reset_index(drop=True)
 
         raw = await self._raw_fetch_ohlcv(symbol=symbol, timeframe=timeframe, limit=limit)
@@ -232,28 +254,35 @@ class CoinInspector:
         current_tf: str,
         current_df: pd.DataFrame,
     ) -> Dict[str, pd.DataFrame]:
+        # Cache raw frames, never a previously filtered snapshot of the current frame.
         now = time.time()
         cached = self._mtf_cache.get(symbol)
-        if cached and (now - cached[0]) < self._mtf_cache_ttl:
-            frames = dict(cached[1])
-            if current_tf in self.MTF_TIMEFRAMES:
-                frames[current_tf] = current_df
-            return frames
-
+        raw_frames = dict(cached[1]) if cached and now - cached[0] < self._mtf_cache_ttl else {}
         frames: Dict[str, pd.DataFrame] = {}
         for tf in self.MTF_TIMEFRAMES:
-            if tf == current_tf and len(current_df) >= 35:
-                frames[tf] = current_df
-                continue
             try:
-                raw = await self._raw_fetch_ohlcv(symbol=symbol, timeframe=tf, limit=65)
-                tf_df = self._to_ohlcv_df(raw)
-                if len(tf_df) > 0:
-                    frames[tf] = tf_df
+                if tf == current_tf and len(current_df) >= 35:
+                    tf_df = current_df.copy()
+                else:
+                    if tf not in raw_frames:
+                        raw = await self._raw_fetch_ohlcv(symbol=symbol, timeframe=tf, limit=65)
+                        raw_frames[tf] = self._to_ohlcv_df(raw)
+                    tf_df = raw_frames[tf].copy()
+                stamps = pd.to_numeric(tf_df["timestamp"], errors="coerce")
+                if stamps.empty or not np.isfinite(stamps).all():
+                    continue
+                magnitude = stamps.abs()
+                stamps = stamps.where(magnitude >= 1e11, stamps * 1000)
+                stamps = stamps.where(magnitude < 1e14, stamps / 1000)
+                stamps = stamps.where(magnitude < 1e17, stamps / 1000)
+                tf_df["timestamp"] = stamps
+                tf_df = tf_df.drop_duplicates("timestamp").sort_values("timestamp")
+                closed = fresh_closed_frame(indexed_candles(tf_df), tf)
+                frames[tf] = closed.reset_index(drop=True)
             except Exception as exc:
                 logger.debug(f"تعذر جلب فريم MTF {tf} للعملة {symbol}: {exc}")
 
-        self._mtf_cache[symbol] = (now, frames)
+        self._mtf_cache[symbol] = (cached[0] if cached and now - cached[0] < self._mtf_cache_ttl else now, raw_frames)
         return frames
 
     async def _fetch_order_book_safe(self, symbol: str, limit: int = 25) -> Optional[Dict[str, Any]]:
@@ -548,7 +577,7 @@ class CoinInspector:
             "continuity_status": continuity_status,
             "continuity_label": continuity_label,
             "confirm_ticks": confirm_ticks,
-            "updated_at": datetime.now().strftime("%H:%M:%S"),
+            "updated_at": datetime.now(timezone.utc).isoformat(),
         }
         self._LAST_ADVISORY_STATE[state_key] = advisory_payload
         return advisory_payload
@@ -563,7 +592,7 @@ class CoinInspector:
         if "/" not in symbol:
             symbol = f"{symbol}/USDT"
 
-        fetch_limit = 160 if timeframe not in self.SECOND_TIMEFRAMES else 110
+        fetch_limit = 300 if timeframe not in self.SECOND_TIMEFRAMES else 110
         df = await self._fetch_ohlcv_df(symbol=symbol, timeframe=timeframe, limit=fetch_limit)
         if len(df) < 35:
             raise ValueError(f"عدد الشموع المتاح ({len(df)}) غير كافٍ للتحليل الفني")
@@ -672,6 +701,9 @@ class CoinInspector:
         if final_signal in {"HOLD", "BOTTOM"} and last_prob >= threshold and not anti_top_now["blocked"]:
             final_signal = "BUY"
 
+        if final_signal == "BUY" and not valid_mtf(mtf_consensus):
+            final_signal = "FILTERED"
+
         if final_signal == "BUY" and mtf_consensus["mtf_consensus_pct"] < 35.0:
             anti_top_now["blocked"] = True
             anti_top_now["reasons"].append(
@@ -710,7 +742,7 @@ class CoinInspector:
         )
 
         time_fmt = "%H:%M:%S" if timeframe in self.SECOND_TIMEFRAMES else "%m-%d %H:%M"
-        chart_df = df.tail(90)
+        chart_df = df.tail(240)
         candles: List[Dict[str, Any]] = []
         for _, row in chart_df.iterrows():
             ts_ms = int(row["timestamp"])

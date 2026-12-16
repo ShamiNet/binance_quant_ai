@@ -55,7 +55,14 @@ class FoundationTests(unittest.TestCase):
             report = SpotBacktestEngine(initial_capital=505., trade_amount_usdt=101.,
                                         fee_rate=1e-3, slippage_bps=0.).run('BTC/USDT', '1h', frame)
         self.assertEqual(report.final_capital, 504.8)
-        self.assertAlmostEqual(report.trades[0].pnl_usdt, -0.201899)
+        trade = report.trades[0]
+        # The 101 USDT budget includes the opening fee. Both fills are at 101.
+        expected_qty = 101. / (101. * 1.001)
+        expected_fees = 2 * expected_qty * 101. * .001
+        self.assertAlmostEqual(trade.quantity, expected_qty)
+        self.assertAlmostEqual(trade.cost, 101.)
+        self.assertAlmostEqual(trade.total_fees, expected_fees)
+        self.assertAlmostEqual(trade.pnl_usdt, -expected_fees)
 
     def test_exit_cannot_reenter_at_the_same_bars_open(self):
         frame = candles(202)

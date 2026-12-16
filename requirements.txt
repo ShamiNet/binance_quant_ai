@@ -13,3 +13,5 @@ shap>=0.46.0
 joblib>=1.4.0
 fastapi>=0.115.0
 uvicorn>=0.30.0
+ddgs==9.16.1
+cryptography>=44

@@ -3,7 +3,8 @@ import math
 from strategy.parameters import normalize_symbol
 
 import os
-from typing import Any
+import re
+from typing import Any, Callable
 
 import ccxt.async_support as ccxt
 
@@ -12,6 +13,62 @@ from core.logger import get_logger
 from notifications.telegram_notifier import TelegramNotifier
 
 logger = get_logger(__name__)
+
+
+def confirmed_buy_fill(order, symbol):
+    """Normalize terminal fill evidence once, preserving base and quote commissions."""
+    filled_qty = float(order.get('filled') or 0)
+    if (order.get('status') not in ('closed', 'canceled', 'expired') or not order.get('id')
+            or not math.isfinite(filled_qty) or filled_qty <= 0):
+        raise RuntimeError('Buy outcome uncertain')
+    cost = float(order.get('cost') or filled_qty * float(order.get('average') or 0))
+    price = float(order.get('average') or cost / filled_qty)
+    if not all(math.isfinite(x) and x > 0 for x in (cost, price)):
+        raise RuntimeError('Missing buy execution evidence')
+    if not math.isclose(cost, price * filled_qty, rel_tol=1e-6, abs_tol=1e-8):
+        raise RuntimeError('Inconsistent buy execution evidence')
+    fees = order.get('fees') or ([order['fee']] if order.get('fee') else [])
+    if not fees:
+        raise RuntimeError('Buy commission evidence unavailable')
+    base, quote = symbol.split('/')
+    commissions = {base: 0., quote: 0.}
+    for fee in fees:
+        currency, amount = fee.get('currency'), float(fee['cost'])
+        if currency not in commissions or not math.isfinite(amount) or amount < 0:
+            raise RuntimeError('Buy commission needs reconciliation')
+        commissions[currency] += amount
+    net = filled_qty - commissions[base]
+    spent = cost + commissions[quote]
+    if not math.isfinite(spent) or not 0 < net <= filled_qty:
+        raise RuntimeError('Buy commission needs reconciliation')
+    return dict(status='filled', side='BUY', order_id=str(order['id']), symbol=symbol,
+                filled_qty=net, gross_filled_qty=filled_qty, avg_price=price, cost_usdt=spent, fees=fees,
+                costs_verified=True)
+
+
+def confirmed_sell_fill(order, symbol):
+    quantity = float(order.get('filled') or 0)
+    cost = float(order.get('cost') or 0)
+    price = float(order.get('average') or (cost / quantity if quantity > 0 else 0))
+    if (order.get('status') not in ('closed', 'canceled', 'expired') or not order.get('id')
+            or not all(math.isfinite(x) and x > 0 for x in (quantity, cost, price))
+            or not math.isclose(cost, quantity*price, rel_tol=1e-6, abs_tol=1e-8)):
+        raise RuntimeError('Sell fill requires reconciliation')
+    fees = order.get('fees') or ([order['fee']] if order.get('fee') is not None else [])
+    if not fees:
+        raise RuntimeError('Sell commission evidence unavailable')
+    commission = 0.
+    for fee in fees:
+        value = float(fee['cost'])
+        if fee.get('currency') != symbol.split('/')[1] or not math.isfinite(value) or value < 0:
+            raise RuntimeError('Sell commission needs valuation before reconciliation')
+        commission += value
+    proceeds = cost-commission
+    if not math.isfinite(proceeds) or proceeds <= 0:
+        raise RuntimeError('Invalid net sell proceeds')
+    return dict(status='executed', side='SELL', exchange_status=order['status'],
+                order_id=str(order['id']), symbol=symbol, filled_qty=quantity, avg_price=price,
+                gross_received_usdt=cost, received_usdt=proceeds, fees=fees, costs_verified=True)
 
 
 class SpotTestnetExecutor:
@@ -124,7 +181,11 @@ class SpotTestnetExecutor:
         symbol: str,
         usdt_amount: float,
         confirmed: bool = False,
+        *,
+        validate_price: Callable[[float], None] | None = None,
+        client_order_id: str | None = None,
     ) -> dict[str, Any]:
+        self.buy_submitted = False
         if not confirmed:
             raise PermissionError("تم رفض التنفيذ: يجب تأكيد أمر الشراء يدوياً (confirmed=True).")
         symbol = normalize_symbol(symbol)
@@ -132,6 +193,8 @@ class SpotTestnetExecutor:
             raise ValueError('Trade amount must be finite.')
         if usdt_amount <= 10.0:
             raise ValueError("الحد الأدنى للشراء التجريبي هو 10 USDT.")
+        if client_order_id is not None and not re.fullmatch(r'erq[a-f0-9]{32}', client_order_id):
+            raise ValueError('Invalid persisted client order id')
 
         await self.exchange.load_markets()
         if symbol not in self.exchange.markets:
@@ -144,14 +207,19 @@ class SpotTestnetExecutor:
         if not math.isfinite(last_price) or last_price <= 0:
             raise RuntimeError(f"سعر غير صالح للعملة {symbol}")
 
+        if validate_price is not None:
+            validate_price(last_price)
         raw_qty = usdt_amount / last_price
         precise_qty = float(self.exchange.amount_to_precision(symbol, raw_qty))
 
-        order = await self.exchange.create_market_buy_order(symbol, precise_qty)
-        filled_qty = float(order.get("filled") or precise_qty)
-        avg_price = float(order.get("average") or order.get("price") or last_price)
-        cost_usdt = float(order.get("cost") or (filled_qty * avg_price))
-        order_id = str(order.get("id", "N/A"))
+        if not math.isfinite(precise_qty) or not 0 < precise_qty <= raw_qty:
+            raise ValueError("Invalid rounded quantity")
+        self.buy_submitted = True
+        order = await self.exchange.create_market_buy_order(symbol, precise_qty, *(
+            [{'clientOrderId': client_order_id}] if client_order_id is not None else []))
+        result = confirmed_buy_fill(order, symbol)
+        filled_qty, avg_price, cost_usdt, order_id = (
+            result['gross_filled_qty'], result['avg_price'], result['cost_usdt'], result['order_id'])
 
         try:
             await self.notifier.send_text(
@@ -165,23 +233,61 @@ class SpotTestnetExecutor:
         except Exception:
             logger.warning("Buy filled; notification delivery failed")
 
-        return {
-            "status": "filled",
-            "side": "BUY",
-            "order_id": order_id,
-            "symbol": symbol,
-            "filled_qty": filled_qty,
-            "avg_price": avg_price,
-            "cost_usdt": round(cost_usdt, 4),
-        }
+        return result
+
+    async def lookup_buy(self, symbol, client_order_id):
+        """Read an existing Spot Testnet order; never submit or cancel one."""
+        return await self._lookup_terminal(symbol, client_order_id, 'buy')
+
+    async def lookup_sell(self, symbol, client_order_id):
+        return await self._lookup_terminal(symbol, client_order_id, 'sell')
+
+    async def _lookup_terminal(self, symbol, client_order_id, side):
+        symbol = normalize_symbol(symbol)
+        prefix = 'erq' if side == 'buy' else 'ers'
+        if not re.fullmatch(prefix+r'[a-f0-9]{32}', client_order_id):
+            raise ValueError('Invalid persisted client order id')
+        await self.exchange.load_markets()
+        if self.exchange.markets.get(symbol, {}).get('spot') is not True:
+            raise ValueError('Only Spot markets are allowed')
+        order = await self.exchange.fetch_order(None, symbol, {'origClientOrderId': client_order_id})
+        if (order.get('clientOrderId') != client_order_id or order.get('symbol') != symbol
+                or order.get('side') != side or not order.get('id')):
+            raise RuntimeError('Order identity is unconfirmed')
+        if order.get('status') not in ('closed', 'canceled', 'expired', 'rejected'):
+            raise RuntimeError('Order remains open; reservation retained')
+        filled = float(order.get('filled'))
+        if not math.isfinite(filled) or filled < 0:
+            raise RuntimeError('Invalid filled quantity')
+        if filled == 0:
+            return dict(status='confirmed_empty', order_id=str(order['id']))
+        trades = await self.exchange.fetch_order_trades(order['id'], symbol)
+        if (not trades or any(str(t.get('order')) != str(order['id']) or t.get('symbol') != symbol
+                              or t.get('side') != side for t in trades)):
+            raise RuntimeError('Missing matching order trades')
+        amounts = [float(t['amount']) for t in trades]
+        costs = [float(t['cost']) for t in trades]
+        if (not all(math.isfinite(v) and v > 0 for v in amounts + costs)
+                or not math.isclose(sum(amounts), filled, rel_tol=1e-8)):
+            raise RuntimeError('Incomplete order trade evidence')
+        fees = []
+        for trade in trades:
+            reported = trade.get('fees') or ([trade['fee']] if trade.get('fee') is not None else [])
+            if not reported:
+                raise RuntimeError('Commission evidence unavailable')
+            fees.extend(reported)
+        normalize = confirmed_buy_fill if side == 'buy' else confirmed_sell_fill
+        return normalize(dict(order, cost=sum(costs), average=sum(costs)/filled, fees=fees), symbol)
 
     async def execute_market_sell(
         self,
         symbol: str,
         quantity: float,
         confirmed: bool = False,
+        *, client_order_id: str | None = None,
     ) -> dict[str, Any]:
         """تنفيذ أمر بيع فوري (Market Sell) على Spot Testnet بعد التأكيد اليدوي."""
+        self.sell_submitted = False
         if not confirmed:
             raise PermissionError("تم رفض التنفيذ: يجب تأكيد أمر البيع يدوياً (confirmed=True).")
         symbol = normalize_symbol(symbol)
@@ -189,6 +295,8 @@ class SpotTestnetExecutor:
             raise ValueError('Trade quantity must be finite.')
         if quantity <= 0:
             raise ValueError("كمية البيع يجب أن تكون أكبر من الصفر.")
+        if client_order_id is not None and not re.fullmatch(r'ers[a-f0-9]{32}', client_order_id):
+            raise ValueError('Invalid persisted sell client order id')
 
         await self.exchange.load_markets()
         if symbol not in self.exchange.markets:
@@ -197,23 +305,20 @@ class SpotTestnetExecutor:
             raise ValueError('Only Spot markets are allowed.')
 
         precise_qty = float(self.exchange.amount_to_precision(symbol, quantity))
-        if precise_qty <= 0:
+        if not math.isfinite(precise_qty) or not 0 < precise_qty <= quantity:
             raise ValueError("الكمية بعد التقريب أقل من الحد الأدنى المسموح للتداول.")
 
         ticker = await self.exchange.fetch_ticker(symbol)
         last_price = float(ticker["last"])
 
-        order = await self.exchange.create_market_sell_order(symbol, precise_qty)
-        if order.get('status') not in ('closed', 'canceled', 'expired', 'rejected'):
-            raise RuntimeError('Sell order is not terminal; reconcile before retrying')
-        filled_qty = float(order.get('filled') or 0)
-        avg_price = float(order.get('average') or 0)
-        if avg_price <= 0 and filled_qty > 0 and order.get('cost'):
-            avg_price = float(order['cost']) / filled_qty
-        if not all(math.isfinite(value) and value > 0 for value in (filled_qty, avg_price)):
-            raise RuntimeError('Sell submitted but fill is unconfirmed; reconcile before retrying')
-        received_usdt = float(order.get("cost") or (filled_qty * avg_price))
-        order_id = str(order.get("id", "N/A"))
+        self.sell_submitted = True
+        order = await self.exchange.create_market_sell_order(symbol, precise_qty, *(
+            [{'clientOrderId': client_order_id}] if client_order_id is not None else []))
+        result = confirmed_sell_fill(order, symbol)
+        if result['filled_qty'] > quantity:
+            raise RuntimeError('Sell quantity exceeds guarded position')
+        filled_qty, avg_price, received_usdt, order_id = (
+            result['filled_qty'], result['avg_price'], result['received_usdt'], result['order_id'])
 
         try:
             await self.notifier.send_text(
@@ -227,14 +332,4 @@ class SpotTestnetExecutor:
         except Exception:
             logger.warning('Sell filled; notification delivery failed')
 
-        return {
-            "status": "executed",
-            "exchange_status": order['status'],
-            "side": "SELL",
-            "order_id": order_id,
-            "symbol": symbol,
-            "filled_qty": filled_qty,
-            "avg_price": avg_price,
-            "received_usdt": received_usdt,
-            "fees": order.get('fees') or ([order['fee']] if order.get('fee') else []),
-        }
+        return result

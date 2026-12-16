@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Any
@@ -11,6 +12,7 @@ import pandas as pd
 from ai.predictor import SpotAIPredictor
 from analysis.indicators import add_technical_indicators
 from analysis.quant_filters import QuantExpertFilters
+from analysis.decision_contract import fresh_closed_frame, passes_mtf
 from core.logger import get_logger
 from strategy.resolver import resolve_strategy, protection_levels
 from data.binance_client import BinanceDataClient
@@ -65,6 +67,7 @@ class SpotMarketScanner:
         timeframe: str,
         df: pd.DataFrame,
         btc_df: pd.DataFrame | None = None,
+        *, closed_only: bool = False,
     ) -> SpotSignal | None:
         if df is None or len(df) < 55:
             return None
@@ -75,8 +78,9 @@ class SpotMarketScanner:
             return None
         enriched = add_technical_indicators(df)
 
-        closed = enriched.iloc[-2]
-        prev = enriched.iloc[-3]
+        offset = 1 if closed_only else 2
+        closed = enriched.iloc[-offset]
+        prev = enriched.iloc[-offset - 1]
 
         close_price = float(closed["close"])
         ema_20 = float(closed["ema_20"])
@@ -114,7 +118,7 @@ class SpotMarketScanner:
         reasons.append(f"تدفق سيولة أعلى من المتوسط ({vol_ratio:.2f}x)")
 
         # فلتر الخبراء (المرحلة 1): حظر الدخول عند القمم والانحراف السلبي على الشمعة المغلقة
-        closed_window = enriched.iloc[:-1].copy()
+        closed_window = (enriched if closed_only else enriched.iloc[:-1]).copy()
         if "rsi" not in closed_window.columns and "rsi_14" in closed_window.columns:
             closed_window["rsi"] = closed_window["rsi_14"]
 
@@ -132,7 +136,8 @@ class SpotMarketScanner:
 
         ai_score: float | None = None
         if self.predictor is not None and self.predictor.is_ready:
-            ai_score = self.predictor.predict_probability(df, btc_df=btc_df)
+            ai_score = (self.predictor.predict_probability(df, btc_df=btc_df, closed_only=True)
+                        if closed_only else self.predictor.predict_probability(df, btc_df=btc_df))
             if ai_score is not None:
                 if ai_score < params["min_ai_confidence"]:
                     logger.info(
@@ -177,6 +182,21 @@ class SpotMarketScanner:
             strategy_revision=params["revision"],
         )
 
+    async def _verify_mtf(self, signal: SpotSignal, df: pd.DataFrame) -> SpotSignal | None:
+        frames = {}
+        for tf in ("1m", "15m", "1h", "4h"):
+            try:
+                raw = df if tf == signal.timeframe else await self.client.fetch_historical_ohlcv(
+                    symbol=signal.symbol, timeframe=tf, limit=65)
+                frames[tf] = fresh_closed_frame(raw, tf)
+            except Exception as exc:
+                logger.debug("MTF %s %s unavailable: %s", signal.symbol, tf, exc)
+        consensus = self.expert_filters.evaluate_mtf_consensus(frames)
+        if not passes_mtf(consensus, 35.0):
+            return None
+        return replace(signal, reasons=signal.reasons + [
+            f"إجماع الفريمات: {consensus['mtf_consensus_pct']:.1f}%"])
+
     async def _verify_order_book_liquidity(
         self,
         exchange: Any,
@@ -186,6 +206,15 @@ class SpotMarketScanner:
         """التحقق من عمق سجل الطلبات (Order Book) للعملات المرشحة واستبعاد الضغط البيعي الحاد."""
         try:
             order_book = await exchange.fetch_order_book(signal.symbol, limit=20)
+            bids, asks = order_book.get("bids"), order_book.get("asks")
+            if not bids or not asks:
+                return None
+            for side in (bids[:20], asks[:20]):
+                for price, quantity, *_ in side:
+                    if not all(math.isfinite(float(v)) and float(v) > 0 for v in (price, quantity)):
+                        return None
+            if float(bids[0][0]) >= float(asks[0][0]):
+                return None
             flow = self.expert_filters.analyze_order_book_and_delta(
                 order_book=order_book,
                 df=df,
@@ -204,8 +233,8 @@ class SpotMarketScanner:
             ]
             return replace(signal, reasons=updated_reasons)
         except Exception as exc:
-            logger.debug("تخطي فحص دفتر الأوامر لـ %s: %s", signal.symbol, exc)
-            return signal
+            logger.debug("تعذر فحص دفتر الأوامر لـ %s: %s", signal.symbol, exc)
+            return None
 
     async def scan_market(
         self,
@@ -226,7 +255,9 @@ class SpotMarketScanner:
                 timeframe=timeframe,
                 limit=250,
             )
+            btc_df = fresh_closed_frame(btc_df, timeframe)
         except Exception as exc:
+            btc_df = None
             logger.warning("تعذر جلب السياق المرجعي للبيتكوين: %s", exc)
 
         signals: list[SpotSignal] = []
@@ -244,12 +275,16 @@ class SpotMarketScanner:
                             limit=250,
                         )
                     )
+                    df = fresh_closed_frame(df, timeframe)
                     signal = self.evaluate_dataframe(
                         symbol=symbol,
                         timeframe=timeframe,
                         df=df,
                         btc_df=btc_df,
+                        closed_only=True,
                     )
+                    if signal is not None:
+                        signal = await self._verify_mtf(signal, df)
                     if signal is not None:
                         verified_signal = await self._verify_order_book_liquidity(
                             exchange=ob_exchange,

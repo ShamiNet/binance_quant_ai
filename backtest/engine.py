@@ -8,15 +8,16 @@ import pandas as pd
 from ai.features import build_features
 from analysis.indicators import add_technical_indicators
 from backtest.records import BacktestReport, TradeRecord
-from backtest.metrics import PERCENT, equity_metrics, profit_factor
+from backtest.metrics import PERCENT, BPS, equity_metrics, profit_factor
 from backtest.simulation import simulate
+from execution.costs import FEE, SLIPPAGE
 
 
 class SpotBacktestEngine:
     """محرك اختبار رجعي واقعي للسوق الفوري (Spot Only) مدعوم بالذكاء الاصطناعي وعمولات المنصة."""
 
     def __init__(self, initial_capital: float = 1050., trade_amount_usdt: float = 250.,
-                 fee_rate: float = 1e-3, slippage_bps: float = 5.) -> None:
+                 fee_rate: float = FEE, slippage_bps: float = SLIPPAGE * BPS) -> None:
         values = (initial_capital, trade_amount_usdt, fee_rate, slippage_bps)
         if not all(math.isfinite(v) for v in values):
             raise ValueError('Backtest values must be finite.')

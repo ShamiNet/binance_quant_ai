@@ -65,6 +65,7 @@ class SpotAIPredictor:
         self,
         df: pd.DataFrame,
         btc_df: pd.DataFrame | None = None,
+        *, closed_only: bool = False,
     ) -> float | None:
         """حساب نسبة احتمالية نجاح الصفقة (0% إلى 100%) لآخر شمعة مغلقة."""
         if not self.is_ready:
@@ -72,7 +73,7 @@ class SpotAIPredictor:
 
         try:
             enriched = build_features(df, btc_df=btc_df)
-            closed_row = enriched.iloc[[-2]][self.feature_columns]
+            closed_row = enriched.iloc[[-1 if closed_only else -2]][self.feature_columns]
             if closed_row.isna().any().any():
                 return None
 
