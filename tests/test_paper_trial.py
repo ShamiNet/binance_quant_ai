@@ -17,13 +17,26 @@ class PaperTrialTests(unittest.TestCase):
         self.book = {'bids': [[99.99, 2]], 'asks': [[100., 2]]}
         self.market = dict(active=True, spot=True, limits={'cost': {'min': 5}})
         self.report = dict(symbol='BTC/USDT', signal='BUY', model_loaded=True,
-            trade_advisory={'action': 'BUY_NOW', 'target_price': 100.}, expert_filters={'anti_top_blocked': False},
+            trade_advisory={'action': 'BUY_NOW', 'target_price': 100.}, expert_filters={'anti_top_blocked': False, 'mtf_consensus': {'complete': True, 'mtf_consensus_pct': 65.}},
             candles=[{'timestamp': datetime.now(timezone.utc).timestamp() * 1e3 - 16 * 60 * 1e3}],
             entry_price=100., stop_loss=98., take_profit_1=104., take_profit_2=106.,
             ai_confidence=75., ai_threshold=65.)
 
     def consider(self):
         return self.trial.consider(self.report, self.book, self.market, lambda q: math.floor(q * 1e6) / 1e6)
+
+    def test_missing_or_invalid_mtf_blocks_entry(self):
+        for consensus in (None, {}, {'mtf_consensus_pct': 90.},
+                          {'complete': False, 'mtf_consensus_pct': 90.},
+                          {'complete': True, 'mtf_consensus_pct': float('nan')},
+                          {'complete': True, 'mtf_consensus_pct': 101.}):
+            with self.subTest(consensus=consensus):
+                self.report['expert_filters']['mtf_consensus'] = consensus
+                self.consider()
+                self.assertIsNone(self.trial.state['position'])
+                self.assertEqual(self.trial.state['cash'], 25.)
+                checks = self.trial.state['candidates']['BTC/USDT']['entry_checks']
+                self.assertFalse(next(c for c in checks if c['code'] == 'mtf')['passed'])
 
     def test_virtual_entry_cost_risk_and_persistence(self):
         self.consider()
@@ -145,7 +158,7 @@ class PaperTrialTests(unittest.TestCase):
     def test_above_threshold_reports_actual_remaining_gates(self):
         self.report.update(ai_confidence=41.99, ai_threshold=41.43, signal='HOLD')
         self.report['trade_advisory']['action'] = 'WAIT_BUY_PULLBACK'
-        self.report['expert_filters']['mtf_consensus'] = {'mtf_consensus_pct': 40.}
+        self.report['expert_filters']['mtf_consensus'] = {'complete': True, 'mtf_consensus_pct': 40.}
         events = self.consider()
         self.assertIsNone(self.trial.state['position'])
         checks = {c['code']: c for c in self.trial.state['candidates']['BTC/USDT']['entry_checks']}
