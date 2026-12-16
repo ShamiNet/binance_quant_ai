@@ -232,28 +232,41 @@ class CoinInspector:
         current_tf: str,
         current_df: pd.DataFrame,
     ) -> Dict[str, pd.DataFrame]:
+        # Cache raw frames, never a previously filtered snapshot of the current frame.
         now = time.time()
         cached = self._mtf_cache.get(symbol)
-        if cached and (now - cached[0]) < self._mtf_cache_ttl:
-            frames = dict(cached[1])
-            if current_tf in self.MTF_TIMEFRAMES:
-                frames[current_tf] = current_df
-            return frames
-
+        raw_frames = dict(cached[1]) if cached and now - cached[0] < self._mtf_cache_ttl else {}
         frames: Dict[str, pd.DataFrame] = {}
         for tf in self.MTF_TIMEFRAMES:
-            if tf == current_tf and len(current_df) >= 35:
-                frames[tf] = current_df
-                continue
             try:
-                raw = await self._raw_fetch_ohlcv(symbol=symbol, timeframe=tf, limit=65)
-                tf_df = self._to_ohlcv_df(raw)
-                if len(tf_df) > 0:
-                    frames[tf] = tf_df
+                if tf == current_tf and len(current_df) >= 35:
+                    tf_df = current_df.copy()
+                else:
+                    if tf not in raw_frames:
+                        raw = await self._raw_fetch_ohlcv(symbol=symbol, timeframe=tf, limit=65)
+                        raw_frames[tf] = self._to_ohlcv_df(raw)
+                    tf_df = raw_frames[tf].copy()
+                stamps = pd.to_numeric(tf_df["timestamp"], errors="coerce")
+                if stamps.empty or not np.isfinite(stamps).all():
+                    continue
+                magnitude = stamps.abs()
+                stamps = stamps.where(magnitude >= 1e11, stamps * 1000)
+                stamps = stamps.where(magnitude < 1e14, stamps / 1000)
+                stamps = stamps.where(magnitude < 1e17, stamps / 1000)
+                tf_df["timestamp"] = stamps
+                tf_df = tf_df.drop_duplicates("timestamp").sort_values("timestamp")
+                closed = closed_history(indexed_candles(tf_df), tf)
+                duration = pd.Timedelta(tf.replace("m", "min"))
+                expected = pd.Timestamp.now(tz="UTC").floor(duration) - duration
+                if len(closed) < 30 or closed.index[-1] != expected:
+                    continue
+                if not (closed.index.to_series().diff().iloc[1:] == duration).all():
+                    continue
+                frames[tf] = closed.reset_index(drop=True)
             except Exception as exc:
                 logger.debug(f"تعذر جلب فريم MTF {tf} للعملة {symbol}: {exc}")
 
-        self._mtf_cache[symbol] = (now, frames)
+        self._mtf_cache[symbol] = (cached[0] if cached and now - cached[0] < self._mtf_cache_ttl else now, raw_frames)
         return frames
 
     async def _fetch_order_book_safe(self, symbol: str, limit: int = 25) -> Optional[Dict[str, Any]]:
@@ -671,6 +684,9 @@ class CoinInspector:
         final_signal = last_sig
         if final_signal in {"HOLD", "BOTTOM"} and last_prob >= threshold and not anti_top_now["blocked"]:
             final_signal = "BUY"
+
+        if final_signal == "BUY" and not mtf_consensus.get("complete", False):
+            final_signal = "FILTERED"
 
         if final_signal == "BUY" and mtf_consensus["mtf_consensus_pct"] < 35.0:
             anti_top_now["blocked"] = True
