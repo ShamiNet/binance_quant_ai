@@ -28,7 +28,8 @@ class PaperWorkerTests(unittest.IsolatedAsyncioTestCase):
     async def report(self, symbol, timeframe):
         return dict(symbol=symbol, signal='BUY', model_loaded=True,
             trade_advisory={'action': 'BUY_NOW', 'target_price': 100.},
-            expert_filters={'anti_top_blocked': False},
+            expert_filters={'anti_top_blocked': False,
+                'mtf_consensus': {'complete': True, 'mtf_consensus_pct': 65.}},
             candles=[{'timestamp': datetime.now(timezone.utc).timestamp() * 1e3 - 16 * 60 * 1e3}],
             entry_price=100., stop_loss=98., take_profit_1=104., take_profit_2=106.,
             ai_confidence=75., ai_threshold=65.)
@@ -68,3 +69,15 @@ class PaperWorkerTests(unittest.IsolatedAsyncioTestCase):
         await self.cycle()
         self.assertIsNone(self.trial.state['position'])
         self.assertTrue(all(c['status'] == 'error' for c in self.trial.state['candidates'].values()))
+
+    async def test_worker_blocks_entry_when_mtf_incomplete(self):
+        self.trial.configure(True, True, False)
+        async def incomplete_report(symbol, timeframe):
+            report = await self.report(symbol, timeframe)
+            report['expert_filters']['mtf_consensus']['complete'] = False
+            return report
+        self.inspector.inspect.side_effect = incomplete_report
+        await self.cycle()
+        self.assertEqual(len(self.trial.state['candidates']), 3)
+        self.assertIsNone(self.trial.state['position'])
+        self.assertFalse(any(e['kind'] == 'opened' for e in self.trial.state['events']))
