@@ -155,6 +155,10 @@ class AdvancedRiskManager:
         sl = float(stop_loss)
         tp1 = float(take_profit_1)
 
+        if not all(math.isfinite(v) for v in (qty, entry, sl, tp1, float(trailing_stop_pct))):
+            raise ValueError("Non-finite guard position input")
+        if take_profit_2 is not None and not math.isfinite(float(take_profit_2)):
+            raise ValueError("Non-finite second target")
         if qty <= 0 or entry <= 0:
             raise ValueError("الكمية وسعر الدخول يجب أن يكونا أكبر من الصفر")
 
