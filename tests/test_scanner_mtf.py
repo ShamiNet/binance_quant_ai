@@ -33,3 +33,27 @@ class ScannerMTFTests(unittest.IsolatedAsyncioTestCase):
             return self.frame(timeframe)
         self.client.fetch_historical_ohlcv = AsyncMock(side_effect=fetch)
         self.assertIsNone(await self.scanner._verify_mtf(self.signal, self.frame("15m")))
+
+
+    async def test_invalid_order_books_block_candidate(self):
+        exchange = MagicMock()
+        for book in ({}, {"bids": [[99, 1]], "asks": []},
+                     {"bids": [[101, 1]], "asks": [[100, 1]]},
+                     {"bids": [[99, float("nan")]], "asks": [[100, 1]]}):
+            with self.subTest(book=book):
+                exchange.fetch_order_book = AsyncMock(return_value=book)
+                self.assertIsNone(await self.scanner._verify_order_book_liquidity(
+                    exchange, self.signal, self.frame("15m")))
+        exchange.fetch_order_book = AsyncMock(side_effect=RuntimeError("timeout"))
+        self.assertIsNone(await self.scanner._verify_order_book_liquidity(
+            exchange, self.signal, self.frame("15m")))
+
+    async def test_valid_order_book_passes(self):
+        exchange = MagicMock()
+        exchange.fetch_order_book = AsyncMock(return_value={
+            "bids": [[99.99, 2]], "asks": [[100., 2]]})
+        self.scanner.expert_filters.analyze_order_book_and_delta = MagicMock(return_value={
+            "flow_bias": "BALANCED", "imbalance_pct": 0.,
+            "flow_label_ar": "balanced", "bid_ask_ratio": 1.})
+        self.assertIsNotNone(await self.scanner._verify_order_book_liquidity(
+            exchange, self.signal, self.frame("15m")))
