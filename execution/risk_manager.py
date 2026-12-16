@@ -340,8 +340,8 @@ class AdvancedRiskManager:
                 if pos.get("break_even_enabled") and not pos.get("break_even_triggered"):
                     half_tp1 = entry + ((tp1 - entry) * 0.5)
                     if current_price >= half_tp1:
-                        be_sl = round(entry * 1.0015, 8)
-                        if be_sl > sl:
+                        be_sl = self._estimated_break_even(entry)
+                        if sl < be_sl < current_price:
                             self._remember_stop(pos, sl, be_sl, 'BREAK_EVEN', current_price, highest)
                             sl = be_sl
                             pos["stop_loss"] = sl
@@ -352,7 +352,7 @@ class AdvancedRiskManager:
                 if pos.get("trailing_stop_enabled") and current_price > entry * 1.003:
                     trail_pct = float(pos.get("trailing_stop_pct", 1.2))
                     candidate_trail_sl = round(highest * (1.0 - (trail_pct / 100.0)), 8)
-                    if candidate_trail_sl >= entry * (1 + 15e-4) and candidate_trail_sl > sl:
+                    if candidate_trail_sl >= self._estimated_break_even(entry) and sl < candidate_trail_sl < current_price:
                         self._remember_stop(pos, sl, candidate_trail_sl, 'TRAILING', current_price, highest)
                         sl = candidate_trail_sl
                         pos["stop_loss"] = sl
@@ -388,6 +388,13 @@ class AdvancedRiskManager:
             self._save_state()
         finally:
             await exchange.close()
+
+    @staticmethod
+    def _estimated_break_even(entry: float) -> float:
+        # Entry is the actual fill; do not charge entry slippage twice.
+        fee = 0.001
+        exit_slippage = 0.0005
+        return math.ceil(entry * (1 + fee) / ((1 - fee) * (1 - exit_slippage)) * 1e8) / 1e8
 
     @staticmethod
     def _remember_stop(position, previous, current, reason, market_price, highest):
