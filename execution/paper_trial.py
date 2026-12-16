@@ -5,6 +5,7 @@ import math
 import sqlite3
 from contextlib import closing
 from datetime import datetime, timezone
+from execution.costs import FEE, SLIPPAGE
 from analysis.decision_contract import valid_mtf, passes_mtf
 
 
@@ -71,8 +72,8 @@ def paper_alert(symbol, message, data):
 
 class PaperTrial:
     symbols = ('BTC/USDT', 'ETH/USDT', 'SOL/USDT')
-    fee = 1e-3
-    slippage = 5e-4
+    fee = FEE
+    slippage = SLIPPAGE
 
     def __init__(self, path):
         self.path = str(path)
@@ -345,4 +346,3 @@ class PaperTrial:
                    else 'شروط الإشارة والتكلفة مجتازة؛ التنفيذ الافتراضي الآلي غير مفعّل.')
         events.append(self.event(status, paper_alert(symbol, message, candidate)))
         self.state['seen'][symbol] = key
-

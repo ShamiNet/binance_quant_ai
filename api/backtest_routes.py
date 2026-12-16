@@ -9,6 +9,9 @@ from pydantic import BaseModel, Field, ConfigDict
 
 from ai.predictor import SpotAIPredictor
 from backtest.engine import SpotBacktestEngine
+from backtest.metrics import BPS
+from backtest.simulation import ALLOCATION, RISK, DAILY_LOSS, MAX_DRIFT
+from execution.costs import FEE, SLIPPAGE
 from backtest.metrics import portfolio_metrics
 from backtest.history import closed_history, TIMEFRAMES
 from backtest.worker import run_cpu
@@ -48,7 +51,7 @@ class PortfolioBacktestRequest(BaseModel):
     tp_mult: float = Field(default=2.2, gt=0.5, le=20.0)
 
 
-    slippage_bps: float = Field(default=5., ge=0., le=50., allow_inf_nan=False)
+    slippage_bps: float = Field(default=SLIPPAGE * BPS, ge=0., le=50., allow_inf_nan=False)
 
     @field_validator('symbols')
     @classmethod
@@ -156,6 +159,11 @@ async def run_portfolio_backtest(req: PortfolioBacktestRequest) -> Dict[str, Any
             "exit_reason": t.exit_reason,
             "pnl_usdt": round(t.pnl_usdt, 2),
             "pnl_pct": round(t.pnl_pct, 2),
+            "quantity": t.quantity,
+            "cost": t.cost,
+            "total_fees": t.total_fees,
+            "total_slippage_cost": t.total_slippage_cost,
+            "planned_risk": t.planned_risk,
         }
         for r in reports
         for t in r.trades[-15:]
@@ -182,6 +190,13 @@ async def run_portfolio_backtest(req: PortfolioBacktestRequest) -> Dict[str, Any
         "skipped_symbols": skipped_symbols,
         "metric_basis": "annualized_bar_equity",
         "slippage_bps": req.slippage_bps,
+        "execution_model": "ohlc_next_open_stop_first",
+        "fee_rate_per_side": FEE,
+        "total_fees": sum(t.total_fees for r in reports for t in r.trades),
+        "total_slippage_cost": sum(t.total_slippage_cost for r in reports for t in r.trades),
+        "per_symbol_limits": dict(max_allocation_fraction=ALLOCATION, risk_fraction=RISK,
+                                  daily_loss_fraction=DAILY_LOSS, entry_drift_fraction=MAX_DRIFT),
+        "execution_warning": "Independent symbol budgets. OHLC cannot verify spread, depth, exchange filters or live advisory checks. Gaps can exceed planned risk.",
         "validation_warning": "AI training provenance is not verified; optimization is in-sample.",
     }
 
@@ -252,5 +267,3 @@ async def optimize_symbol_strategy(req: OptimizeRequest) -> Dict[str, Any]:
         "validation_warning": "Independent out-of-sample validation is required before use.",
         "best_configs": candidates[:5],
     }
-
-

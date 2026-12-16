@@ -62,3 +62,22 @@ class ExecutionInputTests(unittest.IsolatedAsyncioTestCase):
             'id': 'open-a', 'status': 'open', 'filled': 1., 'average': 59.2, 'cost': 59.2})
         with self.assertRaises(RuntimeError):
             await executor.execute_market_sell('BTC/USDT', 2., confirmed=True)
+
+    async def test_buy_requires_evidence_and_deducts_commissions_once(self):
+        executor = self.executor()
+        exchange = executor.exchange
+        exchange.load_markets = AsyncMock()
+        exchange.fetch_ticker = AsyncMock(return_value={'last': 100.})
+        exchange.amount_to_precision = lambda symbol, qty: str(qty)
+        exchange.create_market_buy_order = AsyncMock(side_effect=[
+            dict(status='closed', id='zero', filled=0),
+            dict(status='closed', id='ok', filled=1., cost=100.,
+                 fee=dict(currency='BTC', cost=.001),
+                 fees=[dict(currency='BTC', cost=.001), dict(currency='USDT', cost=.04)])])
+        executor.notifier = AsyncMock()
+        with self.assertRaises(RuntimeError):
+            await executor.execute_market_buy('BTC/USDT', 100, True)
+        result = await executor.execute_market_buy('BTC/USDT', 100, True)
+        self.assertAlmostEqual(result['filled_qty'], .999)
+        self.assertAlmostEqual(result['cost_usdt'], 100.04)
+        self.assertEqual(result['avg_price'], 100.)

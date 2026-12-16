@@ -79,3 +79,13 @@ class PositionSizingSafetyTests(unittest.TestCase):
             self.assertGreater(stop, entry * 1.0015)
             self.assertGreaterEqual(stop * (1 - 0.0005) * (1 - 0.001) + 1e-12,
                                     entry * (1 + 0.001))
+
+    def test_round_trip_costs_count_towards_both_limits(self):
+        for stop in (94., 99.):
+            size = self.size(stop=stop)
+            q = size["recommended_quantity"]
+            spend = q * 100 * 1.0005 * 1.001
+            loss = spend - q * stop * .9995 * .999
+            self.assertLessEqual(spend, 25.)
+            self.assertLessEqual(loss, 1.5)
+            self.assertAlmostEqual(size["actual_risk_usdt"], loss)

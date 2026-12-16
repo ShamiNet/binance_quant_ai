@@ -128,7 +128,7 @@ class EntryAuditRouteTests(unittest.IsolatedAsyncioTestCase):
         from unittest.mock import patch
         audit = self.ledger.capture_entry('SOL/USDT', {'symbol': 'SOL/USDT', 'timeframe': '1h', 'stop_loss': 55.})
         self.ledger.record_buy('order-a', 'SOL/USDT', 2., 58.26, 116.52, entry_audit_id=audit)
-        manager = SimpleNamespace(ensure_started=lambda: None, register_position=lambda **kwargs: dict(kwargs, initial_stop_loss=56.))
+        manager = SimpleNamespace(guard_enabled=True, ensure_started=lambda: None, register_position=lambda **kwargs: dict(kwargs, initial_stop_loss=56.))
         req = self.server.GuardRegisterRequest(symbol='SOL', quantity=2., entry_price=58.26, stop_loss=56., take_profit_1=65., timeframe='1h', entry_audit_id=audit, order_id='order-a')
         with patch.object(self.server, 'TradeLedger', return_value=self.ledger), patch.object(self.server, '_risk_manager', manager):
             result = await self.server.register_guarded_position(req)
@@ -141,7 +141,7 @@ class EntryAuditRouteTests(unittest.IsolatedAsyncioTestCase):
         from types import SimpleNamespace
         from unittest.mock import Mock, patch
         from fastapi import HTTPException
-        manager = SimpleNamespace(ensure_started=Mock(), register_position=Mock())
+        manager = SimpleNamespace(guard_enabled=True, ensure_started=Mock(), register_position=Mock())
         req = self.server.GuardRegisterRequest(symbol='SOL', quantity=2., entry_price=58.26, stop_loss=56., take_profit_1=65., entry_audit_id='missing', order_id='wrong')
         with patch.object(self.server, 'TradeLedger', return_value=self.ledger), patch.object(self.server, '_risk_manager', manager), self.assertRaises(HTTPException):
             await self.server.register_guarded_position(req)
@@ -167,3 +167,53 @@ class EntryAuditRouteTests(unittest.IsolatedAsyncioTestCase):
             result = await self.server.execute_testnet_buy(req)
         self.assertEqual(result['entry_audit_status'], 'binding_failed')
         self.assertEqual(result['order_id'], 'order-a')
+
+    async def test_fill_survives_guard_failure_and_only_protection_is_retried(self):
+        from unittest.mock import AsyncMock, Mock, patch
+        from fastapi import HTTPException
+        from execution.risk_manager import AdvancedRiskManager
+        manager = AdvancedRiskManager.__new__(AdvancedRiskManager)
+        manager.positions = {}
+        manager.guard_enabled = True
+        manager.ensure_started = Mock()
+        manager._save_state = Mock(side_effect=[False, True])
+        executor = AsyncMock()
+        executor.get_usdt_balance.return_value = 1000.
+        executor.execute_market_buy.return_value = dict(
+            order_id="A", filled_qty=.2, avg_price=100., cost_usdt=20., status="filled")
+        req = self.server.ExecuteBuyRequest(symbol="BTC", usdt_amount=20, confirmed=True,
+            protection=dict(reference_entry=100, stop_loss=95, take_profit_1=110))
+        with patch.object(self.server, "TradeLedger", return_value=self.ledger), \
+             patch.object(self.server, "_risk_manager", manager), \
+             patch.object(self.server, "SpotTestnetExecutor", return_value=executor):
+            result = await self.server.execute_testnet_buy(req)
+            self.assertEqual(result["status"], "filled")
+            self.assertEqual(result["protection_status"], "reconciliation_required")
+            self.assertFalse(manager.positions)
+            alert, = TradeLedger(self.ledger.db_path).guard_alerts()
+            self.assertEqual(alert["order_id"], "A")
+            with self.assertRaises(HTTPException):
+                await self.server.execute_testnet_buy(req)
+            executor.execute_market_buy.assert_awaited_once()
+            await self.server.register_guarded_position(self.server.GuardRegisterRequest(
+                symbol="BTC", entry_audit_id=result["entry_audit_id"], order_id="A",
+                quantity=.2, entry_price=100, stop_loss=95, take_profit_1=110))
+            self.assertFalse(self.ledger.guard_alerts())
+            self.assertIn("BTC/USDT", manager.positions)
+
+    async def test_order_timeout_retains_reservation(self):
+        from unittest.mock import AsyncMock, patch
+        from types import SimpleNamespace
+        from fastapi import HTTPException
+        executor = AsyncMock()
+        executor.buy_submitted = True
+        executor.execute_market_buy.side_effect = TimeoutError()
+        req = self.server.ExecuteBuyRequest(symbol="BTC", usdt_amount=20, confirmed=True)
+        with patch.object(self.server, "TradeLedger", return_value=self.ledger), \
+             patch.object(self.server, "_risk_manager", SimpleNamespace(positions={})), \
+             patch.object(self.server, "SpotTestnetExecutor", return_value=executor):
+            for _ in range(2):
+                with self.assertRaises(HTTPException):
+                    await self.server.execute_testnet_buy(req)
+            executor.execute_market_buy.assert_awaited_once()
+            self.assertEqual(self.ledger.guard_alerts()[0]["reason"], "reconciliation_required")

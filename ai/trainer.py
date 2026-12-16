@@ -13,13 +13,13 @@ import shap
 from catboost import CatBoostClassifier
 from sklearn.calibration import CalibratedClassifierCV
 from sklearn.metrics import accuracy_score, average_precision_score, precision_score, roc_auc_score
-from sklearn.model_selection import TimeSeriesSplit
+from ai.model_quality import training_windows, checked_folds, holdout_quality, probabilities
 from xgboost import XGBClassifier
 
 from ai.features import FEATURE_COLUMNS, build_features, create_triple_barrier_labels
 from config.settings import settings
 from core.logger import get_logger
-from ai.temporal_validation import PurgedTimestampSplit, split_holdout, validate_training_history
+from ai.temporal_validation import PurgedTimestampSplit, validate_training_history
 from backtest.history import closed_history
 from ai.provenance import training_provenance
 from ai.portable_xgb import make_ensemble_portable
@@ -84,6 +84,8 @@ class SpotAIModelTrainer:
         horizon: int = 24,
         n_trials: int = 35,
     ) -> TrainingMetrics:
+        if type(horizon) is not int or horizon < 1:
+            raise ValueError("Label horizon must be a positive integer.")
         btc_df = symbol_dfs.get("BTC/USDT")
         prepared_frames: list[pd.DataFrame] = []
 
@@ -120,7 +122,9 @@ class SpotAIModelTrainer:
         # تقسيم زمني صارم مع فجوة عزل (Embargo) لمنع تداخل صفقات الحواجز الثلاثة
         embargo = max(horizon * 2, 24)
         duration = pd.Timedelta(timeframe.replace('m', 'min'))
-        train_df, test_df = split_holdout(full_df, duration * embargo)
+        train_df, threshold_df, test_df = training_windows(full_df, duration * embargo)
+        if not np.isfinite(full_df[FEATURE_COLUMNS].to_numpy(dtype=float)).all():
+            raise ValueError("Non-finite training features.")
 
         X_train = train_df[FEATURE_COLUMNS]
         y_train = train_df["target"].astype(int)
@@ -133,6 +137,8 @@ class SpotAIModelTrainer:
         )
 
         tscv = PurgedTimestampSplit(n_splits=4, embargo=duration * embargo)
+
+        tuning_folds = checked_folds(tscv, X_train, y_train)
 
         def objective(trial: optuna.Trial) -> float:
             params = {
@@ -151,11 +157,9 @@ class SpotAIModelTrainer:
             }
 
             fold_scores: list[float] = []
-            for tr_idx, val_idx in tscv.split(X_train):
+            for tr_idx, val_idx in tuning_folds:
                 X_tr, y_tr = X_train.iloc[tr_idx], y_train.iloc[tr_idx]
                 X_va, y_va = X_train.iloc[val_idx], y_train.iloc[val_idx]
-                if len(np.unique(y_va)) < 2:
-                    continue
                 clf = lgb.LGBMClassifier(**params)
                 clf.fit(X_tr, y_tr)
                 preds = clf.predict_proba(X_va)[:, 1]
@@ -163,7 +167,7 @@ class SpotAIModelTrainer:
                 ap_val = float(average_precision_score(y_va, preds))
                 fold_scores.append(0.60 * auc_val + 0.40 * ap_val)
 
-            return float(np.mean(fold_scores)) if fold_scores else 0.5
+            return float(np.mean(fold_scores))
 
         study = optuna.create_study(direction="maximize")
         study.optimize(objective, n_trials=n_trials, show_progress_bar=False)
@@ -176,6 +180,8 @@ class SpotAIModelTrainer:
 
         # تقسيم زمني للمعايرة (TimeSeriesSplit) لمنع أي تسرب مستقبلي
         cal_cv = PurgedTimestampSplit(n_splits=3, embargo=duration * embargo)
+
+        checked_folds(cal_cv, X_train, y_train)
 
         # 1. LightGBM معاير زمنياً
         base_lgb = lgb.LGBMClassifier(**best_lgb_params)
@@ -217,31 +223,37 @@ class SpotAIModelTrainer:
         shap_sample = X_train.iloc[-min(1500, len(X_train)) :]
         top_features = self._extract_top_features_shap(base_lgb, shap_sample, top_k=5)
 
-        # تقدير العتبة المثلى من آخر 25% من بيانات التدريب (أقرب فترة زمنية للاختبار)
-        val_slice = X_train.iloc[-max(200, int(len(X_train) * 0.25)) :]
+        # فترة مستقلة عن ضبط المعاملات والمعايرة والاختبار النهائي
+        val_slice = threshold_df[FEATURE_COLUMNS]
         val_prob = (
             0.40 * cal_lgb.predict_proba(val_slice)[:, 1]
             + 0.35 * cal_cat.predict_proba(val_slice)[:, 1]
             + 0.25 * cal_xgb.predict_proba(val_slice)[:, 1]
         )
-        optimal_threshold = float(np.clip(np.quantile(val_prob, 0.70), 0.35, 0.65))
+        optimal_threshold = float(np.clip(np.quantile(probabilities(val_prob), 0.70), 0.35, 0.65))
 
         # التنبؤ المجمّع (Soft Voting Ensemble) على بيانات الاختبار المعزولة تماماً
         prob_lgb = cal_lgb.predict_proba(X_test)[:, 1]
         prob_cat = cal_cat.predict_proba(X_test)[:, 1]
         prob_xgb = cal_xgb.predict_proba(X_test)[:, 1]
         y_prob = (0.40 * prob_lgb) + (0.35 * prob_cat) + (0.25 * prob_xgb)
+        quality = holdout_quality(y_test, y_prob)
         y_pred = (y_prob >= optimal_threshold).astype(int)
 
         acc = float(accuracy_score(y_test, y_pred)) * 100.0
         prec = float(precision_score(y_test, y_pred, zero_division=0)) * 100.0
-        try:
-            auc = float(roc_auc_score(y_test, y_prob))
-        except ValueError:
-            auc = 0.5
+        auc = quality["roc_auc"]
 
         pos_rate = float(full_df["target"].mean()) * 100.0
         opt_thresh_pct = round(optimal_threshold * 100.0, 2)
+
+        # Include the threshold window in the model's information cutoff.
+        provenance = training_provenance(pd.concat([train_df, threshold_df]), test_df, FEATURE_COLUMNS, horizon)
+        provenance.update(fit_end=train_df.index.max().isoformat(), fit_rows=len(train_df),
+                          threshold_selection="purged_validation_probability_quantile",
+                          threshold_start=threshold_df.index.min().isoformat(),
+                          threshold_end=threshold_df.index.max().isoformat(),
+                          threshold_rows=len(threshold_df), embargo_bars=embargo)
 
         artifact: dict[str, Any] = {
             "ensemble_models": {
@@ -254,8 +266,9 @@ class SpotAIModelTrainer:
             "horizon": horizon,
             "optimal_threshold_pct": opt_thresh_pct,
             "top_features": top_features,
-            "trained_symbols": list(symbol_dfs.keys()),
-            "provenance": training_provenance(train_df, test_df, FEATURE_COLUMNS, horizon),
+            "trained_symbols": sorted(train_df["symbol"].unique()),
+            "provenance": provenance,
+            "holdout_quality": quality,
         }
 
         model_path = self.get_model_path(timeframe)

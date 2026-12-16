@@ -15,6 +15,11 @@ class TradeRecord:
     exit_reason: str
     pnl_usdt: float
     pnl_pct: float
+    quantity: float = 0.
+    cost: float = 0.
+    total_fees: float = 0.
+    total_slippage_cost: float = 0.
+    planned_risk: float = 0.
 
 
 @dataclass(frozen=True)
@@ -35,4 +40,3 @@ class BacktestReport:
     profit_factor: float
     equity_curve: list[dict[str, Any]]
     trades: list[TradeRecord]
-

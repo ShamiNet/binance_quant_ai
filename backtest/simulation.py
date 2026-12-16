@@ -1,24 +1,52 @@
 """Long-only event sequencing: open entry, intrabar protection, close valuation."""
 import math
 from backtest.metrics import BPS, PERCENT
+from backtest.records import TradeRecord
+
+# Scale the paper wallet's 10 / .25 / .75 USDT caps per 25 USDT sleeve.
+ALLOCATION = 10 / 25
+RISK = .25 / 25
+DAILY_LOSS = .75 / 25
+MAX_DRIFT = .003
+
+
+def plan_entry(reference, opening, atr, sl_mult, tp_mult, fee, slip, budget, risk_limit):
+    # Levels are known at signal close. A gap must not silently move protection.
+    stop, target = reference - sl_mult * atr, reference + tp_mult * atr
+    if not 0 < stop < opening < target or abs(opening / reference - 1) > MAX_DRIFT:
+        return None
+    entry = opening * (1 + slip)
+    unit_cost = entry * (1 + fee)
+    unit_risk = unit_cost - stop * (1 - slip) * (1 - fee)
+    unit_reward = target * (1 - slip) * (1 - fee) - unit_cost
+    if not 0 < unit_risk <= unit_reward or risk_limit <= 0:
+        return None
+    qty = min(budget / unit_cost, risk_limit / unit_risk)
+    return dict(entry=entry, qty=qty, cost=qty * unit_cost, stop=stop, target=target,
+                risk=qty * unit_risk, entry_slip=entry - opening)
 
 
 def simulate(frame, initial, amount, fee, slippage_bps, sl_mult, tp_mult, probabilities, threshold):
     cash, position = initial, None
     trades, curve = [], []
+    day, daily_pnl = None, 0.
     warmup = int(2e2)
     slip = slippage_bps / BPS
     curve.append({'time': frame.index[warmup - 1].isoformat(), 'equity': initial})
 
     def close(price, stamp, reason):
-        nonlocal cash, position
-        from backtest.engine import TradeRecord
+        nonlocal cash, position, daily_pnl
         fill = price * (1. - slip)
         proceeds = position['qty'] * fill * (1. - fee)
-        pnl = proceeds - amount
+        pnl = proceeds - position['cost']
+        daily_pnl += pnl
         cash += proceeds
         trades.append(TradeRecord(position['symbol'], position['time'], stamp,
-                                  position['entry'], fill, reason, pnl, pnl / amount * PERCENT))
+                                  position['entry'], fill, reason, pnl, pnl / position['cost'] * PERCENT,
+                                  quantity=position['qty'], cost=position['cost'],
+                                  total_fees=position['qty'] * (position['entry'] + fill) * fee,
+                                  total_slippage_cost=position['qty'] * (position['entry_slip'] + price - fill),
+                                  planned_risk=position['risk']))
         position = None
 
     for i in range(warmup, len(frame)):
@@ -31,14 +59,18 @@ def simulate(frame, initial, amount, fee, slippage_bps, sl_mult, tp_mult, probab
                   and prev['close'] > prev['ema_50'] and prev['ema_20'] > prev['ema_50']
                   and 45. <= prev['rsi_14'] <= 68. and prev['macd_hist'] > 0
                   and prev['macd_hist'] > prev2['macd_hist'] and prev['volume_ratio'] >= 1.05)
+        timestamp = frame.index[i]
+        utc_day = (timestamp.tz_convert('UTC') if timestamp.tzinfo else timestamp).date()
+        if day != utc_day:
+            day, daily_pnl = utc_day, 0.
         if not had_position and cash >= amount and signal:
-            entry = float(bar['open']) * (1. + slip)
-            stop = entry - sl_mult * atr
-            if stop > 0:
-                cash -= amount
-                position = dict(symbol=frame.attrs['symbol'], time=stamp, entry=entry,
-                                qty=amount * (1. - fee) / entry, stop=stop,
-                                target=entry + tp_mult * atr)
+            basis = min(initial, cash)
+            position = plan_entry(float(prev['close']), float(bar['open']), atr, sl_mult, tp_mult,
+                                  fee, slip, min(amount, basis * ALLOCATION),
+                                  min(basis * RISK, initial * DAILY_LOSS + daily_pnl))
+            if position:
+                cash -= position['cost']
+                position.update(symbol=frame.attrs['symbol'], time=stamp)
         if position is not None:
             opening = float(bar['open'])
             if opening <= position['stop']:

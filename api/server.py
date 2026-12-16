@@ -147,7 +147,21 @@ class ScannerRunRequest(BaseModel):
     notify_telegram: bool = True
 
 
+class BuyProtection(BaseModel):
+    model_config = {"allow_inf_nan": False, "extra": "forbid"}
+    reference_entry: float = Field(gt=0)
+    stop_loss: float = Field(gt=0)
+    take_profit_1: float = Field(gt=0)
+    take_profit_2: float | None = Field(default=None, gt=0)
+    risk_pct: float = Field(default=1.5, gt=0, le=3)
+    strategy_revision: int = Field(default=0, ge=0)
+    break_even_enabled: bool = True
+    trailing_stop_enabled: bool = True
+    trailing_stop_pct: float = Field(default=1.2, ge=0.3, le=10)
+
+
 class ExecuteBuyRequest(SpotRequest):
+    protection: BuyProtection | None = None
     entry_context: EntryContext | None = None
     symbol: str
     usdt_amount: float = Field(..., gt=0)
@@ -547,15 +561,37 @@ async def execute_testnet_buy(req: ExecuteBuyRequest) -> Dict[str, Any]:
     ledger = TradeLedger()
     try:
         context = req.entry_context.model_dump(mode='json') if req.entry_context else None
-        audit_id = ledger.capture_entry(symbol, context)
+        plan = req.protection
+        if plan:
+            if not (round(plan.stop_loss, 8) > 0 and round(plan.stop_loss, 8) <
+                    round(plan.reference_entry, 8) < round(plan.take_profit_1, 8) and
+                    (plan.take_profit_2 is None or round(plan.take_profit_2, 8) > round(plan.take_profit_1, 8))):
+                raise ValueError("Invalid protection levels")
+            if not _risk_manager.guard_enabled:
+                raise ValueError("Guard disabled")
+        audit_id = ledger.capture_entry(symbol, context, reserve=True)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     executor = None
     filled = False
     try:
         executor = SpotTestnetExecutor()
+        if plan:
+            balance = await executor.get_usdt_balance()
+
+            def validate_price(price):
+                if (not _risk_manager.guard_enabled or not plan.stop_loss < price < plan.take_profit_1
+                        or abs(price / plan.reference_entry - 1) > 0.003):
+                    raise ValueError("Price drift or guard state invalid")
+                sizing = _risk_manager.calculate_position_size(
+                    symbol, price, plan.stop_loss, balance, plan.risk_pct)
+                if not 12 <= req.usdt_amount <= sizing["recommended_usdt"]:
+                    raise ValueError("Order outside safe sizing limits")
+
+            validate_price(plan.reference_entry)
         result = await executor.execute_market_buy(
             symbol=symbol, usdt_amount=req.usdt_amount, confirmed=True,
+            **({"validate_price": validate_price} if plan else {}),
         )
         filled = True
         result['entry_audit_id'] = audit_id
@@ -569,8 +605,25 @@ async def execute_testnet_buy(req: ExecuteBuyRequest) -> Dict[str, Any]:
         except Exception:
             logger.error('Filled order could not be bound to entry audit %s', audit_id)
             result['entry_audit_status'] = 'binding_failed'
+        result["protection_status"] = "pending"
+        if plan:
+            try:
+                guard = await register_guarded_position(GuardRegisterRequest(
+                    **plan.model_dump(exclude={"reference_entry", "risk_pct"}),
+                    symbol=symbol, quantity=result["filled_qty"], entry_price=result["avg_price"],
+                    entry_audit_id=audit_id, order_id=str(result["order_id"]),
+                    timeframe=context.get("timeframe") if context else None))
+                result["protection_status"] = guard["status"]
+                result["protection_audit_status"] = guard["protection_audit_status"]
+            except Exception:
+                logger.critical("Filled buy requires guard reconciliation %s %s", symbol, audit_id)
+                result["protection_status"] = "reconciliation_required"
         return result
     except Exception as exc:
+        if getattr(executor, "buy_submitted", False) is True:
+            logger.critical("Unconfirmed buy %s %s", symbol, audit_id)
+            ledger.flag_uncertain(audit_id)
+            raise HTTPException(409, "تحقق من نتيجة الأمر قبل إعادة المحاولة") from exc
         if not filled:
             ledger.fail_entry(audit_id)
         raise HTTPException(status_code=4 * 10**2, detail=str(exc)) from exc
@@ -655,7 +708,9 @@ async def compute_position_size(req: PositionSizeRequest) -> Dict[str, Any]:
 @app.get("/risk/guard/status")
 async def get_position_guard_status() -> Dict[str, Any]:
     _risk_manager.ensure_started()
-    return _risk_manager.get_status()
+    status = _risk_manager.get_status()
+    alerts = TradeLedger().guard_alerts()
+    return {**status, "protection_alerts": alerts, "pending_count": len(alerts)}
 
 
 @app.post("/risk/guard/register")
@@ -672,6 +727,8 @@ async def register_guarded_position(req: GuardRegisterRequest) -> Dict[str, Any]
                 quantity=req.quantity, entry_price=req.entry_price,
             )
         _risk_manager.ensure_started()
+        if not _risk_manager.guard_enabled:
+            raise ValueError("Guard disabled")
         record = _risk_manager.register_position(
             symbol=req.symbol,
             quantity=req.quantity,

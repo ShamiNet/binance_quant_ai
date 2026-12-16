@@ -1,4 +1,5 @@
 import asyncio
+from execution.costs import FEE, SLIPPAGE
 from datetime import datetime
 import inspect
 import json
@@ -109,14 +110,16 @@ class AdvancedRiskManager:
         stop_distance = entry - sl
         stop_distance_pct = stop_distance / entry * 100.0
         risk_usdt = balance * clamped_risk / 100.0
-        cap = min(risk_usdt / (stop_distance / entry), balance * allocation / 100.0)
+        unit_cost = entry * (1 + SLIPPAGE) * (1 + FEE)
+        unit_loss = unit_cost - sl * (1 - SLIPPAGE) * (1 - FEE)
+        cap = entry * min(risk_usdt / unit_loss, balance * allocation / 100 / unit_cost)
         if cap < 12.0:
             raise ValueError("Safe allocation below minimum order size (12 USDT)")
         recommended_qty = math.floor(cap / entry * 1_000_000) / 1_000_000
         recommended_usdt = recommended_qty * entry
-        if recommended_usdt < 12.0 or recommended_usdt > cap or recommended_qty * stop_distance > risk_usdt:
+        if recommended_usdt < 12.0 or recommended_usdt > cap or recommended_qty * unit_loss > risk_usdt:
             raise ValueError("Rounded quantity violates order or risk limits")
-        actual_risk_usdt = recommended_qty * stop_distance
+        actual_risk_usdt = recommended_qty * unit_loss
 
         return {
             "symbol": sym,
@@ -392,8 +395,8 @@ class AdvancedRiskManager:
     @staticmethod
     def _estimated_break_even(entry: float) -> float:
         # Entry is the actual fill; do not charge entry slippage twice.
-        fee = 0.001
-        exit_slippage = 0.0005
+        fee = FEE
+        exit_slippage = SLIPPAGE
         return math.ceil(entry * (1 + fee) / ((1 - fee) * (1 - exit_slippage)) * 1e8) / 1e8
 
     @staticmethod

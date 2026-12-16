@@ -3,7 +3,7 @@ import math
 from strategy.parameters import normalize_symbol
 
 import os
-from typing import Any
+from typing import Any, Callable
 
 import ccxt.async_support as ccxt
 
@@ -124,7 +124,10 @@ class SpotTestnetExecutor:
         symbol: str,
         usdt_amount: float,
         confirmed: bool = False,
+        *,
+        validate_price: Callable[[float], None] | None = None,
     ) -> dict[str, Any]:
+        self.buy_submitted = False
         if not confirmed:
             raise PermissionError("تم رفض التنفيذ: يجب تأكيد أمر الشراء يدوياً (confirmed=True).")
         symbol = normalize_symbol(symbol)
@@ -144,14 +147,33 @@ class SpotTestnetExecutor:
         if not math.isfinite(last_price) or last_price <= 0:
             raise RuntimeError(f"سعر غير صالح للعملة {symbol}")
 
+        if validate_price is not None:
+            validate_price(last_price)
         raw_qty = usdt_amount / last_price
         precise_qty = float(self.exchange.amount_to_precision(symbol, raw_qty))
 
+        if not math.isfinite(precise_qty) or not 0 < precise_qty <= raw_qty:
+            raise ValueError("Invalid rounded quantity")
+        self.buy_submitted = True
         order = await self.exchange.create_market_buy_order(symbol, precise_qty)
-        filled_qty = float(order.get("filled") or precise_qty)
-        avg_price = float(order.get("average") or order.get("price") or last_price)
-        cost_usdt = float(order.get("cost") or (filled_qty * avg_price))
-        order_id = str(order.get("id", "N/A"))
+        filled_qty = float(order.get("filled") or 0)
+        if (order.get("status") not in ("closed", "canceled", "expired") or not order.get("id")
+                or not math.isfinite(filled_qty) or filled_qty <= 0):
+            raise RuntimeError("Buy outcome uncertain")
+        cost_usdt = float(order.get("cost") or filled_qty * float(order.get("average") or 0))
+        avg_price = float(order.get("average") or cost_usdt / filled_qty)
+        if not all(math.isfinite(x) and x > 0 for x in (cost_usdt, avg_price)):
+            raise RuntimeError("Missing buy execution evidence")
+        order_id = str(order["id"])
+        fees = order.get("fees") or ([order["fee"]] if order.get("fee") else [])
+        base, quote = symbol.split("/")
+        def commission(currency):
+            return sum(float(f["cost"]) for f in fees if f.get("currency") == currency)
+
+        net_qty = filled_qty - commission(base)
+        spent = cost_usdt + commission(quote)
+        if not (0 < net_qty <= filled_qty and cost_usdt <= spent and math.isfinite(spent)):
+            raise RuntimeError("Buy commission needs reconciliation")
 
         try:
             await self.notifier.send_text(
@@ -170,9 +192,11 @@ class SpotTestnetExecutor:
             "side": "BUY",
             "order_id": order_id,
             "symbol": symbol,
-            "filled_qty": filled_qty,
+            "filled_qty": net_qty,
+            "gross_filled_qty": filled_qty,
             "avg_price": avg_price,
-            "cost_usdt": round(cost_usdt, 4),
+            "cost_usdt": spent,
+            "fees": fees,
         }
 
     async def execute_market_sell(
