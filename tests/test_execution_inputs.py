@@ -38,7 +38,8 @@ class ExecutionInputTests(unittest.IsolatedAsyncioTestCase):
         executor.exchange.amount_to_precision = lambda symbol, qty: str(qty)
         executor.exchange.fetch_ticker = AsyncMock(return_value={'last': 59.1})
         executor.exchange.create_market_sell_order = AsyncMock(return_value={
-            'id': 'sell-a', 'status': 'closed', 'filled': 2., 'average': 59.2, 'cost': 118.4})
+            'id': 'sell-a', 'status': 'closed', 'filled': 2., 'average': 59.2, 'cost': 118.4,
+            'fee': {'currency': 'USDT', 'cost': 0.}})
         executor.notifier = SimpleNamespace(send_text=AsyncMock(side_effect=RuntimeError('mock notification')))
         result = await executor.execute_market_sell('BTC/USDT', 2., confirmed=True)
         self.assertEqual(result['avg_price'], 59.2)

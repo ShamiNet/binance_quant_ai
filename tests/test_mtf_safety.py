@@ -12,7 +12,7 @@ def candles(tf, count=65):
     end = pd.Timestamp.now(tz="UTC").floor(duration)
     index = pd.date_range(end=end, periods=count, freq=duration)
     return pd.DataFrame({
-        "timestamp": index.asi8 // 10**6,
+        "timestamp": index.as_unit("ms").asi8,
         "open": 100., "high": 102., "low": 99.,
         "close": [100. + i / 100 for i in range(count)],
         "volume": 10.,

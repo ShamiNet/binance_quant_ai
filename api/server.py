@@ -12,6 +12,8 @@ from api.authentication import ApiAuthentication
 from api.web_sessions import router as web_auth_router
 from api.request_types import SpotRequest
 from api.entry_context import EntryContext
+from execution.portfolio_budget import validate_portfolio_budget
+from execution.manual_sell import ManualSellService, ManualSellUncertain
 from api.paper_five_routes import router as paper_five_router, start as start_paper_five, stop as stop_paper_five
 from api.binance_account_routes import router as binance_account_router
 from api.assistant_routes import router as assistant_router
@@ -25,7 +27,7 @@ import ccxt.async_support as ccxt_async
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 import pandas as pd
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from ai.predictor import SpotAIPredictor
 from ai.model_metadata import predictor_threshold
@@ -110,7 +112,7 @@ async def _on_startup() -> None:
     start_paper_five()
 
 
-@app.on_event('shutdown')
+@app.on_event("shutdown")
 async def _stop_paper_trial() -> None:
     await stop_paper_trial()
     await stop_paper_five()
@@ -159,18 +161,32 @@ class BuyProtection(BaseModel):
     trailing_stop_enabled: bool = True
     trailing_stop_pct: float = Field(default=1.2, ge=0.3, le=10)
 
+    @model_validator(mode='after')
+    def valid_levels(self):
+        if not (0 < round(self.stop_loss, 8) < round(self.reference_entry, 8)
+                < round(self.take_profit_1, 8)):
+            raise ValueError('Invalid protection levels')
+        if self.take_profit_2 is not None and round(self.take_profit_2, 8) <= round(self.take_profit_1, 8):
+            raise ValueError('Second target must exceed first target')
+        return self
+
 
 class ExecuteBuyRequest(SpotRequest):
-    protection: BuyProtection | None = None
+    protection: BuyProtection
     entry_context: EntryContext | None = None
     symbol: str
     usdt_amount: float = Field(..., gt=0)
     confirmed: bool = False
 
 
+class ExecuteSellReconcileRequest(BaseModel):
+    request_id: str = Field(pattern=r'^[a-f0-9]{32}$')
+
+
 class ExecuteSellRequest(SpotRequest):
+    request_id: str = Field(pattern=r"^[a-f0-9]{32}$")
     symbol: str
-    quantity: Optional[float] = None
+    quantity: Optional[float] = Field(default=None, gt=0)
     confirmed: bool = False
 
 
@@ -569,7 +585,10 @@ async def execute_testnet_buy(req: ExecuteBuyRequest) -> Dict[str, Any]:
                 raise ValueError("Invalid protection levels")
             if not _risk_manager.guard_enabled:
                 raise ValueError("Guard disabled")
-        audit_id = ledger.capture_entry(symbol, context, reserve=True)
+        audit_id = ledger.capture_entry(symbol, context, reserve=True, buy_plan={
+            'protection': plan.model_dump(), 'usdt_amount': req.usdt_amount,
+            'timeframe': context.get('timeframe') if context else None,
+        })
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     executor = None
@@ -587,13 +606,17 @@ async def execute_testnet_buy(req: ExecuteBuyRequest) -> Dict[str, Any]:
                     symbol, price, plan.stop_loss, balance, plan.risk_pct)
                 if not 12 <= req.usdt_amount <= sizing["recommended_usdt"]:
                     raise ValueError("Order outside safe sizing limits")
+                validate_portfolio_budget(_risk_manager.positions, balance, req.usdt_amount,
+                                          price, plan.stop_loss)
 
             validate_price(plan.reference_entry)
         result = await executor.execute_market_buy(
             symbol=symbol, usdt_amount=req.usdt_amount, confirmed=True,
+            client_order_id='erq'+audit_id,
             **({"validate_price": validate_price} if plan else {}),
         )
         filled = True
+        ledger.preserve_buy_receipt(audit_id, result)
         result['entry_audit_id'] = audit_id
         try:
             result['ledger_id'] = ledger.record_buy(
@@ -619,8 +642,14 @@ async def execute_testnet_buy(req: ExecuteBuyRequest) -> Dict[str, Any]:
                 logger.critical("Filled buy requires guard reconciliation %s %s", symbol, audit_id)
                 result["protection_status"] = "reconciliation_required"
         return result
+    except asyncio.CancelledError:
+        if getattr(executor, 'buy_submitted', False) is True or filled:
+            ledger.flag_uncertain(audit_id)
+        else:
+            ledger.fail_entry(audit_id)
+        raise
     except Exception as exc:
-        if getattr(executor, "buy_submitted", False) is True:
+        if getattr(executor, "buy_submitted", False) is True or filled:
             logger.critical("Unconfirmed buy %s %s", symbol, audit_id)
             ledger.flag_uncertain(audit_id)
             raise HTTPException(409, "تحقق من نتيجة الأمر قبل إعادة المحاولة") from exc
@@ -635,47 +664,93 @@ async def execute_testnet_buy(req: ExecuteBuyRequest) -> Dict[str, Any]:
                 logger.warning("Buy executor cleanup failed")
 
 
+class ReconcileBuyRequest(BaseModel):
+    entry_audit_id: str = Field(pattern=r'^[a-f0-9]{32}$')
+
+
+_buy_reconciliation_lock = asyncio.Lock()
+
+
+@app.post('/testnet/reconcile-buy')
+async def reconcile_testnet_buy(req: ReconcileBuyRequest):
+    """Recover an existing fill and protection; this route never calls a buy method."""
+    async with _buy_reconciliation_lock:
+        ledger = TradeLedger()
+        executor = None
+        try:
+            recovery = ledger.buy_recovery(req.entry_audit_id)
+            if not recovery['reserved']:
+                if recovery['status'] == 'filled':
+                    return dict(status='already_resolved', entry_audit_id=req.entry_audit_id)
+                raise ValueError('Order reservation is no longer active')
+            result = recovery['receipt']
+            if result is None:
+                executor = SpotTestnetExecutor()
+                result = await executor.lookup_buy(recovery['symbol'], recovery['plan']['client_order_id'])
+                if result['status'] == 'confirmed_empty':
+                    ledger.fail_entry(req.entry_audit_id)
+                    return dict(status='confirmed_empty', entry_audit_id=req.entry_audit_id)
+                ledger.preserve_buy_receipt(req.entry_audit_id, result)
+            if recovery['status'] == 'pending':
+                ledger.record_buy(str(result['order_id']), recovery['symbol'], result['filled_qty'],
+                                  result['avg_price'], result['cost_usdt'], entry_audit_id=req.entry_audit_id)
+            plan = BuyProtection(**recovery['plan']['protection'])
+            symbol = recovery['symbol']
+            if not _risk_manager.guard_enabled:
+                raise ValueError('Guard disabled; reservation retained')
+            if symbol in _risk_manager.positions:
+                existing = _risk_manager.positions[symbol]
+                for key, value in dict(quantity=result['filled_qty'], entry_price=result['avg_price'],
+                                       initial_stop_loss=plan.stop_loss, take_profit_1=plan.take_profit_1,
+                                       entry_audit_id=req.entry_audit_id, order_id=str(result['order_id'])).items():
+                    if existing.get(key) != value:
+                        raise ValueError('Conflicting active guard; manual reconciliation required')
+                if not _risk_manager._save_state():
+                    raise ValueError('Guard persistence is unconfirmed')
+                ledger.record_protection(req.entry_audit_id, existing)
+                return dict(status='filled', protection_status='registered', protection_audit_status='recorded')
+            guard = await register_guarded_position(GuardRegisterRequest(
+                **plan.model_dump(exclude={'reference_entry', 'risk_pct'}), symbol=symbol,
+                quantity=result['filled_qty'], entry_price=result['avg_price'],
+                entry_audit_id=req.entry_audit_id, order_id=str(result['order_id']),
+                timeframe=recovery['plan']['timeframe']))
+            return dict(status='filled', protection_status=guard['status'],
+                        protection_audit_status=guard['protection_audit_status'], entry_audit_id=req.entry_audit_id)
+        except Exception as exc:
+            # Missing/late order responses never authorize a new order or clear a reservation.
+            logger.warning('Buy reconciliation remains unresolved: %s', req.entry_audit_id)
+            raise HTTPException(409, 'تسوية الأمر لم تكتمل؛ لا تكرر الشراء.') from exc
+        finally:
+            if executor is not None:
+                try:
+                    await executor.close()
+                except Exception:
+                    logger.warning('Reconciliation transport cleanup failed')
+
+
 @app.post("/testnet/execute-sell")
 async def execute_testnet_sell(req: ExecuteSellRequest) -> Dict[str, Any]:
     if not req.confirmed:
-        raise HTTPException(status_code=400, detail="يجب تأكيد أمر البيع قبل التنفيذ.")
-    executor = SpotTestnetExecutor()
+        raise HTTPException(400, "يجب تأكيد البيع قبل التنفيذ.")
     try:
-        sell_qty = req.quantity
-        if sell_qty is None or sell_qty <= 0:
-            portfolio = await executor.get_portfolio_holdings()
-            for h in portfolio.get("holdings", []):
-                if h.get("symbol") == req.symbol.upper().strip():
-                    sell_qty = float(h.get("free_qty", 0.0))
-                    break
-        if sell_qty is None or sell_qty <= 0:
-            raise HTTPException(status_code=400, detail=f"لا توجد كمية متاحة للبيع للعملة {req.symbol}")
-
-        result = await executor.execute_market_sell(
-            symbol=req.symbol,
-            quantity=sell_qty,
-            confirmed=True,
-        )
-        try:
-            ledger = TradeLedger()
-            if hasattr(ledger, "record_trade"):
-                ledger.record_trade(
-                    order_id=str(result.get("order_id", "N/A")),
-                    symbol=req.symbol,
-                    side="SELL",
-                    quantity=float(result.get("filled_qty", sell_qty)),
-                    price=float(result.get("avg_price", 0.0)),
-                    usdt_amount=float(result.get("received_usdt", 0.0)),
-                )
-        except Exception as log_exc:
-            logger.debug(f"تخطي تسجيل البيع في السجل: {log_exc}")
-        return result
-    except HTTPException:
-        raise
+        service = ManualSellService(TradeLedger(), _risk_manager, SpotTestnetExecutor)
+        return await service.execute(req.symbol, req.quantity, req.request_id)
+    except ManualSellUncertain as exc:
+        raise HTTPException(409, dict(code='sell_reconciliation_required', request_id=req.request_id,
+                                     message='راجع نتيجة البيع دون إعادة إرسال الأمر.')) from exc
     except Exception as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
-    finally:
-        await executor.close()
+        logger.warning('Manual sale rejected before confirmed settlement')
+        raise HTTPException(400, 'تعذر قبول طلب البيع؛ راجع الكمية وحالة الأوامر.') from exc
+
+
+@app.post('/testnet/reconcile-sell')
+async def reconcile_manual_sell(req: ExecuteSellReconcileRequest):
+    try:
+        service = ManualSellService(TradeLedger(), _risk_manager, SpotTestnetExecutor)
+        return await service.reconcile(req.request_id)
+    except Exception as exc:
+        raise HTTPException(409, dict(code='sell_reconciliation_required', request_id=req.request_id,
+                                     message='تسوية البيع لم تكتمل؛ لا تكرر البيع.')) from exc
 
 
 # ==================== مسارات إدارة المخاطر ومراقب الصفقات ====================
@@ -709,23 +784,64 @@ async def compute_position_size(req: PositionSizeRequest) -> Dict[str, Any]:
 async def get_position_guard_status() -> Dict[str, Any]:
     _risk_manager.ensure_started()
     status = _risk_manager.get_status()
-    alerts = TradeLedger().guard_alerts()
-    return {**status, "protection_alerts": alerts, "pending_count": len(alerts)}
+    ledger = TradeLedger()
+    manual = ledger.manual_sell_alerts()
+    alerts = ledger.guard_alerts()+manual
+    return {**status, "protection_alerts": alerts, "manual_sell_alerts": manual, "pending_count": len(alerts)}
+
+
+@app.get('/monitoring/status')
+async def passive_monitoring_status():
+    from analysis.operational_status import operational_status, pending_buys, pending_manual_sells
+    from config.settings import settings
+    from api import paper_trial_routes as fifteen, paper_five_routes as five
+    def worker(module, interval):
+        task = module._task
+        return (module._engine.state if module._engine is not None else None,
+                task is not None and not task.done(), interval)
+    return operational_status(worker(fifteen,30), worker(five,10),
+        dict(positions=_risk_manager.positions,guard_enabled=_risk_manager.guard_enabled),
+        pending_buys(settings.base_dir/'quant_signals.db'),
+        manual_pending=pending_manual_sells(settings.base_dir/'quant_signals.db'))
+
+
+@app.get('/reports/pnl')
+async def verified_pnl_report():
+    from analysis.operational_status import period_pnl
+    from config.settings import settings
+    return period_pnl(settings.base_dir/'quant_signals.db')
+
+
+@app.post('/risk/guard/reconcile-sell')
+async def reconcile_guard_sell(req: SpotRequest):
+    try:
+        return await _risk_manager.reconcile_close(req.symbol)
+    except Exception as exc:
+        logger.warning('Guard sell reconciliation remains unresolved for %s', req.symbol)
+        raise HTTPException(409, 'تسوية البيع لم تكتمل؛ لا تكرر البيع.') from exc
 
 
 @app.post("/risk/guard/register")
 async def register_guarded_position(req: GuardRegisterRequest) -> Dict[str, Any]:
+    async with _risk_manager._evaluation_lock:
+        return await _register_guarded_position_unlocked(req)
+
+
+async def _register_guarded_position_unlocked(req: GuardRegisterRequest) -> Dict[str, Any]:
     try:
         bound = req.entry_audit_id is not None or req.order_id is not None
-        ledger = TradeLedger() if bound else None
+        ledger = TradeLedger()
+        cost_binding = {}
         if bound:
             if not req.entry_audit_id or not req.order_id:
                 raise ValueError('Both entry_audit_id and order_id are required')
-            ledger.validate_guard_binding(
+            cost_binding = ledger.validate_guard_binding(
                 entry_audit_id=req.entry_audit_id, order_id=req.order_id,
                 symbol=req.symbol, timeframe=req.timeframe,
                 quantity=req.quantity, entry_price=req.entry_price,
             )
+        if ledger.manual_sell_pending(req.symbol):
+            raise ValueError('Manual sale must be reconciled before changing protection')
         _risk_manager.ensure_started()
         if not _risk_manager.guard_enabled:
             raise ValueError("Guard disabled")
@@ -741,9 +857,12 @@ async def register_guarded_position(req: GuardRegisterRequest) -> Dict[str, Any]
             trailing_stop_pct=req.trailing_stop_pct,
             timeframe=req.timeframe,
             strategy_revision=req.strategy_revision,
+            entry_audit_id=req.entry_audit_id,
+            order_id=req.order_id,
+            **cost_binding,
         )
         audit_status = 'unbound'
-        if ledger is not None:
+        if bound:
             try:
                 ledger.record_protection(req.entry_audit_id, record)
                 audit_status = 'recorded'
@@ -757,12 +876,19 @@ async def register_guarded_position(req: GuardRegisterRequest) -> Dict[str, Any]
 
 @app.delete("/risk/guard/{symbol:path}")
 async def remove_guarded_position(symbol: str) -> Dict[str, Any]:
-    removed = _risk_manager.remove_position(symbol)
+    async with _risk_manager._evaluation_lock:
+        try:
+            if TradeLedger().manual_sell_pending(normalize_symbol(symbol)):
+                raise ValueError('Manual sale is still pending')
+            removed = _risk_manager.remove_position(symbol)
+        except Exception as exc:
+            raise HTTPException(409, 'تعذر إزالة حماية مرتبطة بأمر معلق أو حفظ الحالة.') from exc
     return {"status": "removed" if removed else "not_found", "symbol": symbol}
 
 
 @app.post("/risk/guard/toggle")
 async def toggle_position_guard(req: GuardToggleRequest) -> Dict[str, Any]:
-    _risk_manager.ensure_started()
-    enabled = _risk_manager.set_guard_enabled(req.enabled)
+    async with _risk_manager._evaluation_lock:
+        _risk_manager.ensure_started()
+        enabled = _risk_manager.set_guard_enabled(req.enabled)
     return {"guard_enabled": enabled}

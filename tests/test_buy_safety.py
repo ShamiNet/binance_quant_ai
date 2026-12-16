@@ -18,7 +18,8 @@ class BuySafetyTests(unittest.IsolatedAsyncioTestCase):
              patch.object(self.server, 'SpotTestnetExecutor', side_effect=AssertionError('Order path reached')):
             with self.assertRaises(HTTPException) as error:
                 await self.server.execute_testnet_buy(self.server.ExecuteBuyRequest(
-                    symbol='btc', usdt_amount=101., confirmed=True))
+                    symbol='btc', usdt_amount=101., confirmed=True,
+                    protection=dict(reference_entry=100, stop_loss=95, take_profit_1=110)))
         self.assertEqual(error.exception.status_code, 409)
 
     async def test_public_health_does_not_start_the_guard(self):

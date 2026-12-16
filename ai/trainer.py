@@ -237,7 +237,7 @@ class SpotAIModelTrainer:
         prob_cat = cal_cat.predict_proba(X_test)[:, 1]
         prob_xgb = cal_xgb.predict_proba(X_test)[:, 1]
         y_prob = (0.40 * prob_lgb) + (0.35 * prob_cat) + (0.25 * prob_xgb)
-        quality = holdout_quality(y_test, y_prob)
+        quality = holdout_quality(y_test, y_prob, optimal_threshold)
         y_pred = (y_prob >= optimal_threshold).astype(int)
 
         acc = float(accuracy_score(y_test, y_pred)) * 100.0

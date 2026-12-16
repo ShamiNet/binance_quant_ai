@@ -4,6 +4,7 @@ import sqlite3
 from contextlib import contextmanager
 from storage.entry_audit import EntryAuditMixin, init_audits
 from storage.guard_closures import GuardClosureMixin, init_guard_closures
+from storage.manual_sells import ManualSellMixin, init_manual_sells
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -11,7 +12,7 @@ from typing import Any
 from config.settings import settings
 
 
-class TradeLedger(EntryAuditMixin, GuardClosureMixin):
+class TradeLedger(EntryAuditMixin, GuardClosureMixin, ManualSellMixin):
     """سجل الصفقات المنفذة لحساب متوسط التكلفة وصافي الأرباح والخسائر المحققة (PnL)."""
 
     def __init__(self, db_path: Path | None = None) -> None:
@@ -46,6 +47,7 @@ class TradeLedger(EntryAuditMixin, GuardClosureMixin):
                 )
                 """
             )
+            init_manual_sells(conn)
             init_audits(conn)
             init_guard_closures(conn)
             conn.commit()

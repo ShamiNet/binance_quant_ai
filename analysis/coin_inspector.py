@@ -100,7 +100,7 @@ class CoinInspector:
         self,
         symbol: str,
         timeframe: str,
-        limit: int = 160,
+        limit: int = 300,
         since: Optional[int] = None,
     ) -> Any:
         candidate_methods = [
@@ -157,14 +157,32 @@ class CoinInspector:
             await temp_exchange.close()
 
     @staticmethod
-    def _to_ohlcv_df(raw: Any) -> pd.DataFrame:
+    def _normalize_ts_series(series: pd.Series) -> pd.Series:
+        ts = pd.to_numeric(series, errors="coerce").fillna(0).astype("int64")
+        if len(ts) == 0:
+            return ts
+        med = int(ts.abs().median())
+        if med == 0:
+            return ts
+        if med < 10**11:
+            return ts * 10**3
+        if med > 10**17:
+            return ts // 10**6
+        if med > 10**14:
+            return ts // 10**3
+        return ts
+
+    @classmethod
+    def _to_ohlcv_df(cls, raw: Any) -> pd.DataFrame:
         if isinstance(raw, pd.DataFrame):
             df = raw.copy()
             if "timestamp" not in df.columns:
                 if isinstance(df.index, pd.DatetimeIndex):
-                    df["timestamp"] = (df.index.astype("int64") // 10**6)
+                    idx_utc = df.index.tz_localize("UTC") if df.index.tz is None else df.index.tz_convert("UTC")
+                    df["timestamp"] = idx_utc.as_unit("ms").asi8
                 else:
-                    df["timestamp"] = np.arange(len(df)) * 60000
+                    df["timestamp"] = np.arange(len(df), dtype="int64") * 60000
+            df["timestamp"] = cls._normalize_ts_series(df["timestamp"])
             return df.reset_index(drop=True)
 
         if not raw:
@@ -172,9 +190,12 @@ class CoinInspector:
 
         cols = ["timestamp", "open", "high", "low", "close", "volume"]
         rows = [r[:6] for r in raw if len(r) >= 6]
-        return pd.DataFrame(rows, columns=cols)
+        df = pd.DataFrame(rows, columns=cols)
+        if len(df) > 0:
+            df["timestamp"] = cls._normalize_ts_series(df["timestamp"])
+        return df
 
-    async def _fetch_ohlcv_df(self, symbol: str, timeframe: str, limit: int = 160) -> pd.DataFrame:
+    async def _fetch_ohlcv_df(self, symbol: str, timeframe: str, limit: int = 300) -> pd.DataFrame:
         if timeframe in self.SECOND_TIMEFRAMES:
             raw_1_obj = await self._raw_fetch_ohlcv(symbol=symbol, timeframe="1s", limit=1000)
             df_1 = self._to_ohlcv_df(raw_1_obj)
@@ -201,7 +222,7 @@ class CoinInspector:
 
             if timeframe == "1s":
                 resampled = df_1s[["open", "high", "low", "close", "volume"]].tail(limit).copy()
-                resampled["timestamp"] = (resampled.index.astype("int64") // 10**6)
+                resampled["timestamp"] = resampled.index.as_unit("ms").asi8
                 return resampled.reset_index(drop=True)
 
             rule = self.SECOND_TIMEFRAMES[timeframe]
@@ -218,7 +239,7 @@ class CoinInspector:
                 )
                 .dropna()
             )
-            resampled["timestamp"] = (resampled.index.astype("int64") // 10**6)
+            resampled["timestamp"] = resampled.index.as_unit("ms").asi8
             return resampled.tail(limit).reset_index(drop=True)
 
         raw = await self._raw_fetch_ohlcv(symbol=symbol, timeframe=timeframe, limit=limit)
@@ -571,7 +592,7 @@ class CoinInspector:
         if "/" not in symbol:
             symbol = f"{symbol}/USDT"
 
-        fetch_limit = 160 if timeframe not in self.SECOND_TIMEFRAMES else 110
+        fetch_limit = 300 if timeframe not in self.SECOND_TIMEFRAMES else 110
         df = await self._fetch_ohlcv_df(symbol=symbol, timeframe=timeframe, limit=fetch_limit)
         if len(df) < 35:
             raise ValueError(f"عدد الشموع المتاح ({len(df)}) غير كافٍ للتحليل الفني")
@@ -721,7 +742,7 @@ class CoinInspector:
         )
 
         time_fmt = "%H:%M:%S" if timeframe in self.SECOND_TIMEFRAMES else "%m-%d %H:%M"
-        chart_df = df.tail(90)
+        chart_df = df.tail(240)
         candles: List[Dict[str, Any]] = []
         for _, row in chart_df.iterrows():
             ts_ms = int(row["timestamp"])

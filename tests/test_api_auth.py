@@ -18,7 +18,9 @@ class ApiAuthTests(unittest.IsolatedAsyncioTestCase):
 
         for path in ['/testnet/execute-buy', '/testnet/execute-sell', '/risk/guard/register',
                      '/risk/guard/toggle', '/ai/train', '/scanner/run', '/backtest/walk-forward',
-                     '/testnet/balance', '/testnet/trades', '/risk/guard/BTC/USDT']:
+                     '/testnet/balance', '/testnet/trades', '/risk/guard/BTC/USDT',
+                     '/reports/pnl', '/monitoring/status', '/risk/guard/reconcile-sell', '/testnet/reconcile-buy',
+                     '/testnet/reconcile-sell']:
             self.app.add_api_route(path, handler, methods=['GET', 'POST', 'DELETE'])
         self.app.add_api_route('/health', lambda: {'status': 'ok'})
         self.secret = 'execution-secret-' * 3
@@ -31,7 +33,10 @@ class ApiAuthTests(unittest.IsolatedAsyncioTestCase):
                              ('POST', '/risk/guard/register'), ('POST', '/risk/guard/toggle'),
                              ('DELETE', '/risk/guard/BTC/USDT'), ('POST', '/ai/train'),
                              ('POST', '/scanner/run'), ('POST', '/backtest/walk-forward'),
-                             ('GET', '/testnet/balance'), ('GET', '/testnet/trades')]:
+                             ('GET', '/testnet/balance'), ('GET', '/testnet/trades'),
+                             ('GET', '/reports/pnl'), ('GET', '/monitoring/status'),
+                             ('POST', '/risk/guard/reconcile-sell'), ('POST', '/testnet/reconcile-buy'),
+                             ('POST', '/testnet/reconcile-sell')]:
             status, _ = await request(self.app, method, path)
             self.assertEqual(status, 401, (method, path))
         self.assertEqual(self.effects, [])

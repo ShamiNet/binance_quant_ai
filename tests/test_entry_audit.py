@@ -1,4 +1,5 @@
 import gc
+import asyncio
 import json
 import sqlite3
 import tempfile
@@ -86,6 +87,14 @@ class EntryAuditRouteTests(unittest.IsolatedAsyncioTestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.ledger = TradeLedger(Path(self.temp.name) / 'ledger.db')
+        from execution.risk_manager import AdvancedRiskManager
+        from unittest.mock import Mock
+        self.manager = AdvancedRiskManager(Path(self.temp.name) / 'guards.json')
+        self.manager.ensure_started = Mock()
+
+    def buy_request(self, **kwargs):
+        kwargs.setdefault('protection', dict(reference_entry=58.26, stop_loss=55., take_profit_1=65.))
+        return self.server.ExecuteBuyRequest(**kwargs)
 
     async def test_captured_before_mocked_exchange_and_bound_after_fill(self):
         from types import SimpleNamespace
@@ -94,10 +103,10 @@ class EntryAuditRouteTests(unittest.IsolatedAsyncioTestCase):
             with self.ledger._connect() as conn:
                 self.assertEqual(conn.execute('SELECT status FROM entry_audits').fetchone()[0], 'pending')
             return dict(order_id='order-a', filled_qty=2., avg_price=58.26, cost_usdt=116.52)
-        executor = SimpleNamespace(execute_market_buy=buy, close=AsyncMock())
-        req = self.server.ExecuteBuyRequest(symbol='SOL', usdt_amount=116.52, confirmed=True,
+        executor = SimpleNamespace(execute_market_buy=buy, get_usdt_balance=AsyncMock(return_value=1000.), close=AsyncMock())
+        req = self.buy_request(symbol='SOL', usdt_amount=116.52, confirmed=True,
             entry_context=dict(symbol='SOL', timeframe='1h', recommendation_action='BUY', stop_loss=55.))
-        with patch.object(self.server, 'TradeLedger', return_value=self.ledger), patch.object(self.server, 'SpotTestnetExecutor', return_value=executor), patch.object(self.server, '_risk_manager', SimpleNamespace(positions={})):
+        with patch.object(self.server, 'TradeLedger', return_value=self.ledger), patch.object(self.server, 'SpotTestnetExecutor', return_value=executor), patch.object(self.server, '_risk_manager', self.manager):
             result = await self.server.execute_testnet_buy(req)
         self.assertEqual(result['entry_audit_status'], 'filled')
         self.assertEqual(self.ledger.get_summary()['trades'][0]['entry_audit']['context']['stop_loss'], 55.)
@@ -106,18 +115,18 @@ class EntryAuditRouteTests(unittest.IsolatedAsyncioTestCase):
         from types import SimpleNamespace
         from unittest.mock import patch
         from fastapi import HTTPException
-        req = self.server.ExecuteBuyRequest(symbol='SOL', usdt_amount=116.52, confirmed=True,
+        req = self.buy_request(symbol='SOL', usdt_amount=116.52, confirmed=True,
             entry_context=dict(symbol='BTC', timeframe='1h'))
-        with patch.object(self.server, 'TradeLedger', return_value=self.ledger), patch.object(self.server, 'SpotTestnetExecutor', side_effect=AssertionError('Exchange reached')), patch.object(self.server, '_risk_manager', SimpleNamespace(positions={})), self.assertRaises(HTTPException):
+        with patch.object(self.server, 'TradeLedger', return_value=self.ledger), patch.object(self.server, 'SpotTestnetExecutor', side_effect=AssertionError('Exchange reached')), patch.object(self.server, '_risk_manager', self.manager), self.assertRaises(HTTPException):
             await self.server.execute_testnet_buy(req)
 
     async def test_exchange_failure_retains_failed_evidence_without_trade(self):
         from types import SimpleNamespace
         from unittest.mock import AsyncMock, patch
         from fastapi import HTTPException
-        executor = SimpleNamespace(execute_market_buy=AsyncMock(side_effect=RuntimeError('mock rejection')), close=AsyncMock())
-        req = self.server.ExecuteBuyRequest(symbol='SOL', usdt_amount=116.52, confirmed=True)
-        with patch.object(self.server, 'TradeLedger', return_value=self.ledger), patch.object(self.server, 'SpotTestnetExecutor', return_value=executor), patch.object(self.server, '_risk_manager', SimpleNamespace(positions={})), self.assertRaises(HTTPException):
+        executor = SimpleNamespace(get_usdt_balance=AsyncMock(return_value=1000.), execute_market_buy=AsyncMock(side_effect=RuntimeError('mock rejection')), close=AsyncMock())
+        req = self.buy_request(symbol='SOL', usdt_amount=116.52, confirmed=True)
+        with patch.object(self.server, 'TradeLedger', return_value=self.ledger), patch.object(self.server, 'SpotTestnetExecutor', return_value=executor), patch.object(self.server, '_risk_manager', self.manager), self.assertRaises(HTTPException):
             await self.server.execute_testnet_buy(req)
         with self.ledger._connect() as conn:
             self.assertEqual(conn.execute('SELECT status FROM entry_audits').fetchone()[0], 'failed')
@@ -128,7 +137,7 @@ class EntryAuditRouteTests(unittest.IsolatedAsyncioTestCase):
         from unittest.mock import patch
         audit = self.ledger.capture_entry('SOL/USDT', {'symbol': 'SOL/USDT', 'timeframe': '1h', 'stop_loss': 55.})
         self.ledger.record_buy('order-a', 'SOL/USDT', 2., 58.26, 116.52, entry_audit_id=audit)
-        manager = SimpleNamespace(guard_enabled=True, ensure_started=lambda: None, register_position=lambda **kwargs: dict(kwargs, initial_stop_loss=56.))
+        manager = SimpleNamespace(_evaluation_lock=asyncio.Lock(),guard_enabled=True, ensure_started=lambda: None, register_position=lambda **kwargs: dict(kwargs, initial_stop_loss=56.))
         req = self.server.GuardRegisterRequest(symbol='SOL', quantity=2., entry_price=58.26, stop_loss=56., take_profit_1=65., timeframe='1h', entry_audit_id=audit, order_id='order-a')
         with patch.object(self.server, 'TradeLedger', return_value=self.ledger), patch.object(self.server, '_risk_manager', manager):
             result = await self.server.register_guarded_position(req)
@@ -141,7 +150,7 @@ class EntryAuditRouteTests(unittest.IsolatedAsyncioTestCase):
         from types import SimpleNamespace
         from unittest.mock import Mock, patch
         from fastapi import HTTPException
-        manager = SimpleNamespace(guard_enabled=True, ensure_started=Mock(), register_position=Mock())
+        manager = SimpleNamespace(_evaluation_lock=asyncio.Lock(),guard_enabled=True, ensure_started=Mock(), register_position=Mock())
         req = self.server.GuardRegisterRequest(symbol='SOL', quantity=2., entry_price=58.26, stop_loss=56., take_profit_1=65., entry_audit_id='missing', order_id='wrong')
         with patch.object(self.server, 'TradeLedger', return_value=self.ledger), patch.object(self.server, '_risk_manager', manager), self.assertRaises(HTTPException):
             await self.server.register_guarded_position(req)
@@ -151,9 +160,9 @@ class EntryAuditRouteTests(unittest.IsolatedAsyncioTestCase):
     async def test_close_failure_does_not_hide_fill_or_suggest_order_retry(self):
         from types import SimpleNamespace
         from unittest.mock import AsyncMock, patch
-        executor = SimpleNamespace(execute_market_buy=AsyncMock(return_value=dict(order_id='order-a', filled_qty=2., avg_price=58.26, cost_usdt=116.52)), close=AsyncMock(side_effect=RuntimeError('mock cleanup failure')))
-        req = self.server.ExecuteBuyRequest(symbol='SOL', usdt_amount=116.52, confirmed=True)
-        with patch.object(self.server, 'TradeLedger', return_value=self.ledger), patch.object(self.server, 'SpotTestnetExecutor', return_value=executor), patch.object(self.server, '_risk_manager', SimpleNamespace(positions={})):
+        executor = SimpleNamespace(get_usdt_balance=AsyncMock(return_value=1000.), execute_market_buy=AsyncMock(return_value=dict(order_id='order-a', filled_qty=2., avg_price=58.26, cost_usdt=116.52)), close=AsyncMock(side_effect=RuntimeError('mock cleanup failure')))
+        req = self.buy_request(symbol='SOL', usdt_amount=116.52, confirmed=True)
+        with patch.object(self.server, 'TradeLedger', return_value=self.ledger), patch.object(self.server, 'SpotTestnetExecutor', return_value=executor), patch.object(self.server, '_risk_manager', self.manager):
             result = await self.server.execute_testnet_buy(req)
         self.assertEqual(result['entry_audit_status'], 'filled')
         self.assertEqual(len(self.ledger.get_summary()['trades']), 1)
@@ -161,9 +170,9 @@ class EntryAuditRouteTests(unittest.IsolatedAsyncioTestCase):
     async def test_binding_failure_returns_fill_with_explicit_audit_failure(self):
         from types import SimpleNamespace
         from unittest.mock import AsyncMock, patch
-        executor = SimpleNamespace(execute_market_buy=AsyncMock(return_value=dict(order_id='order-a', filled_qty=2., avg_price=58.26, cost_usdt=116.52)), close=AsyncMock())
-        req = self.server.ExecuteBuyRequest(symbol='SOL', usdt_amount=116.52, confirmed=True)
-        with patch.object(self.server, 'TradeLedger', return_value=self.ledger), patch.object(self.server, 'SpotTestnetExecutor', return_value=executor), patch.object(self.server, '_risk_manager', SimpleNamespace(positions={})), patch.object(self.ledger, 'record_buy', side_effect=sqlite3.OperationalError('mock disk issue')):
+        executor = SimpleNamespace(get_usdt_balance=AsyncMock(return_value=1000.), execute_market_buy=AsyncMock(return_value=dict(order_id='order-a', filled_qty=2., avg_price=58.26, cost_usdt=116.52)), close=AsyncMock())
+        req = self.buy_request(symbol='SOL', usdt_amount=116.52, confirmed=True)
+        with patch.object(self.server, 'TradeLedger', return_value=self.ledger), patch.object(self.server, 'SpotTestnetExecutor', return_value=executor), patch.object(self.server, '_risk_manager', self.manager), patch.object(self.ledger, 'record_buy', side_effect=sqlite3.OperationalError('mock disk issue')):
             result = await self.server.execute_testnet_buy(req)
         self.assertEqual(result['entry_audit_status'], 'binding_failed')
         self.assertEqual(result['order_id'], 'order-a')
@@ -173,6 +182,7 @@ class EntryAuditRouteTests(unittest.IsolatedAsyncioTestCase):
         from fastapi import HTTPException
         from execution.risk_manager import AdvancedRiskManager
         manager = AdvancedRiskManager.__new__(AdvancedRiskManager)
+        manager._evaluation_lock = asyncio.Lock()
         manager.positions = {}
         manager.guard_enabled = True
         manager.ensure_started = Mock()
@@ -181,7 +191,7 @@ class EntryAuditRouteTests(unittest.IsolatedAsyncioTestCase):
         executor.get_usdt_balance.return_value = 1000.
         executor.execute_market_buy.return_value = dict(
             order_id="A", filled_qty=.2, avg_price=100., cost_usdt=20., status="filled")
-        req = self.server.ExecuteBuyRequest(symbol="BTC", usdt_amount=20, confirmed=True,
+        req = self.buy_request(symbol="BTC", usdt_amount=20, confirmed=True,
             protection=dict(reference_entry=100, stop_loss=95, take_profit_1=110))
         with patch.object(self.server, "TradeLedger", return_value=self.ledger), \
              patch.object(self.server, "_risk_manager", manager), \
@@ -208,9 +218,10 @@ class EntryAuditRouteTests(unittest.IsolatedAsyncioTestCase):
         executor = AsyncMock()
         executor.buy_submitted = True
         executor.execute_market_buy.side_effect = TimeoutError()
-        req = self.server.ExecuteBuyRequest(symbol="BTC", usdt_amount=20, confirmed=True)
+        executor.get_usdt_balance.return_value = 1000.
+        req = self.buy_request(symbol="BTC", usdt_amount=20, confirmed=True)
         with patch.object(self.server, "TradeLedger", return_value=self.ledger), \
-             patch.object(self.server, "_risk_manager", SimpleNamespace(positions={})), \
+             patch.object(self.server, "_risk_manager", self.manager), \
              patch.object(self.server, "SpotTestnetExecutor", return_value=executor):
             for _ in range(2):
                 with self.assertRaises(HTTPException):

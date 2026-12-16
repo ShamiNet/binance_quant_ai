@@ -2,6 +2,7 @@
 import json
 import math
 from datetime import datetime, timezone
+from execution.costs import close_cost_basis
 
 
 def init_guard_closures(conn):
@@ -30,10 +31,12 @@ class GuardClosureMixin:
         entry = float(snapshot['entry_price'])
         if not order_id or order_id in ('N/A', 'None') or not all(math.isfinite(v) and v > 0 for v in (quantity, price, proceeds, entry)):
             raise ValueError('Confirmed finite fill values are required')
-        pnl = proceeds - quantity * entry
+        cost, basis, verified = close_cost_basis(snapshot, quantity)
+        pnl = proceeds - cost
         snapshot = dict(snapshot, pnl_usdt=round(pnl, 2),
-                        pnl_pct=round(pnl / (quantity * entry) * 1e2, 2),
-                        pnl_basis='guard_entry_before_fees')
+                        pnl_pct=round(pnl / cost * 1e2, 2),
+                        net_pnl_usdt=round(pnl, 8) if verified else None,
+                        pnl_basis=basis)
         payload = json.dumps(snapshot, ensure_ascii=False, allow_nan=False)
         with self._connect() as conn:
             existing = conn.execute('SELECT snapshot_json FROM guard_closures WHERE symbol=? AND order_id=?', (symbol, order_id)).fetchone()

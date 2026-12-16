@@ -37,6 +37,6 @@ class BacktestReport:
     win_rate_pct: float
     max_drawdown_pct: float
     sharpe_ratio: float
-    profit_factor: float
+    profit_factor: float | None
     equity_curve: list[dict[str, Any]]
     trades: list[TradeRecord]

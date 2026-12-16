@@ -35,13 +35,36 @@ def probabilities(values):
     return values
 
 
-def holdout_quality(labels, scores):
+def holdout_quality(labels, scores, threshold=.5):
     require_binary(labels)
     scores = probabilities(scores)
+    labels = np.asarray(labels)
+    if labels.ndim != 1 or len(labels) != len(scores) or not np.isfinite(threshold) or not 0 < threshold < 1:
+        raise ValueError('Unaligned holdout or invalid classification threshold')
     auc = float(roc_auc_score(labels, scores))
     ap = float(average_precision_score(labels, scores))
     prevalence = float(np.mean(labels))
     if auc <= 0.5 or ap <= prevalence:
         raise ValueError(f"Model failed holdout baselines: AUC={auc}, AP={ap}, prevalence={prevalence}")
+    selected = scores >= threshold
+    tp = int(np.sum(selected & (labels == 1)))
+    fp = int(np.sum(selected & (labels == 0)))
+    fn = int(np.sum(~selected & (labels == 1)))
+    bins = []
+    bucket = np.minimum((scores * 10).astype(int), 9)
+    for index in range(10):
+        mask = bucket == index
+        if mask.any():
+            bins.append(dict(lower=index/10, upper=(index+1)/10, samples=int(mask.sum()),
+                             mean_probability=float(scores[mask].mean()), observed_rate=float(labels[mask].mean())))
+    ece = sum(b['samples']/len(labels)*abs(b['mean_probability']-b['observed_rate']) for b in bins)
+    brier = float(brier_score_loss(labels, scores))
+    baseline = prevalence * (1-prevalence)
     return dict(roc_auc=auc, average_precision=ap, prevalence=prevalence,
-                brier_score=float(brier_score_loss(labels, scores)))
+                brier_score=brier, brier_baseline=baseline, brier_skill=1-brier/baseline,
+                samples=len(labels), positives=int((labels == 1).sum()), negatives=int((labels == 0).sum()),
+                classification_threshold=float(threshold), selected=int(selected.sum()),
+                precision=tp/(tp+fp) if tp+fp else None, recall=tp/(tp+fn),
+                f1=2*tp/(2*tp+fp+fn), calibration_bins=bins, calibration_ece=ece,
+                evidence_status='limited_sample' if len(labels)<120 or min(int((labels==1).sum()),int((labels==0).sum()))<20 else 'holdout_measured',
+                warning='Classifier holdout metrics do not establish trading profitability or absence of drift.')

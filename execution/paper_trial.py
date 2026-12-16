@@ -1,5 +1,6 @@
 """A persistent virtual wallet. This module has no exchange execution dependency."""
 import copy
+from backtest.metrics import performance_summary
 import json
 import math
 import sqlite3
@@ -115,6 +116,8 @@ class PaperTrial:
             depth_cost=sum(trade['total_depth_cost'] for trade in trades),
             gross_pnl=sum(trade['gross_pnl'] for trade in trades),
             equity_change=result['equity'] - 25., scope='retained_trades_max_75')
+        result['performance_summary'] = dict(performance_summary(trades), scope='retained_trades_max_75',
+                                             equity_history_warning='Full marked equity curve is not recorded.')
         return result
 
     def trade_costs(self, trade):
