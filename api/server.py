@@ -635,8 +635,8 @@ async def compute_position_size(req: PositionSizeRequest) -> Dict[str, Any]:
         executor = SpotTestnetExecutor()
         try:
             balance = float(await executor.get_usdt_balance())
-        except Exception:
-            balance = 1000.0
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail="Account balance unavailable; sizing refused") from exc
         finally:
             await executor.close()
 
