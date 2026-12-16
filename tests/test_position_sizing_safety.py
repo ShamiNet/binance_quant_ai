@@ -43,3 +43,20 @@ class PositionSizingSafetyTests(unittest.TestCase):
                 manager.register_position(**values)
         self.assertEqual(manager.positions, {})
         manager._save_state.assert_not_called()
+
+
+    def test_guard_rejects_invalid_price_order(self):
+        from unittest.mock import MagicMock
+        manager = AdvancedRiskManager.__new__(AdvancedRiskManager)
+        manager.positions = {}
+        manager._save_state = MagicMock()
+        for changes in ({"stop_loss": 100.}, {"stop_loss": 0.},
+                        {"take_profit_1": 99.}, {"take_profit_2": 110.},
+                        {"stop_loss": 99.999999999}):
+            values = dict(symbol="BTC/USDT", quantity=1., entry_price=100.,
+                          stop_loss=95., take_profit_1=110., take_profit_2=115.)
+            values.update(changes)
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                manager.register_position(**values)
+        self.assertEqual(manager.positions, {})
+        manager._save_state.assert_not_called()
