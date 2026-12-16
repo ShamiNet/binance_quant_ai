@@ -9,7 +9,7 @@ import pandas as pd
 import ai.features as ai_features
 from ai.predictor import SpotAIPredictor
 from analysis.quant_filters import QuantExpertFilters
-from analysis.decision_contract import valid_mtf
+from analysis.decision_contract import valid_mtf, fresh_closed_frame
 from config.settings import Settings
 from core.logger import get_logger
 from strategy.resolver import resolve_strategy, protection_levels
@@ -256,13 +256,7 @@ class CoinInspector:
                 stamps = stamps.where(magnitude < 1e17, stamps / 1000)
                 tf_df["timestamp"] = stamps
                 tf_df = tf_df.drop_duplicates("timestamp").sort_values("timestamp")
-                closed = closed_history(indexed_candles(tf_df), tf)
-                duration = pd.Timedelta(tf.replace("m", "min"))
-                expected = pd.Timestamp.now(tz="UTC").floor(duration) - duration
-                if len(closed) < 30 or closed.index[-1] != expected:
-                    continue
-                if not (closed.index.to_series().diff().iloc[1:] == duration).all():
-                    continue
+                closed = fresh_closed_frame(indexed_candles(tf_df), tf)
                 frames[tf] = closed.reset_index(drop=True)
             except Exception as exc:
                 logger.debug(f"تعذر جلب فريم MTF {tf} للعملة {symbol}: {exc}")
