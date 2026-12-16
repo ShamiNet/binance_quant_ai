@@ -60,3 +60,14 @@ class PositionSizingSafetyTests(unittest.TestCase):
                 manager.register_position(**values)
         self.assertEqual(manager.positions, {})
         manager._save_state.assert_not_called()
+
+
+    def test_guard_registration_rolls_back_on_save_failure(self):
+        from unittest.mock import MagicMock
+        manager = AdvancedRiskManager.__new__(AdvancedRiskManager)
+        manager.positions = {}
+        manager._save_state = MagicMock(return_value=False)
+        with self.assertRaises(RuntimeError):
+            manager.register_position("BTC/USDT", 1., 100., 95., 110., 115.)
+        self.assertEqual(manager.positions, {})
+        manager._save_state.assert_called_once()
