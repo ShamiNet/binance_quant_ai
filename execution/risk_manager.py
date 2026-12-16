@@ -97,36 +97,26 @@ class AdvancedRiskManager:
         - recommended_usdt = risk_usdt / نسبة مسافة وقف الخسارة
         """
         sym = self._normalize_symbol(symbol)
-        balance = max(float(account_balance_usdt), 0.0)
-        entry = float(entry_price)
-        sl = float(stop_loss)
-        clamped_risk = min(max(float(risk_pct), 0.25), 10.0)
-
-        if entry <= 0:
-            raise ValueError("سعر الدخول يجب أن يكون أكبر من الصفر")
-
-        if sl <= 0 or sl >= entry:
-            sl = round(entry * 0.985, 8)
+        balance, entry, sl, clamped_risk, allocation = map(float, (
+            account_balance_usdt, entry_price, stop_loss, risk_pct, max_allocation_pct))
+        if not all(math.isfinite(v) for v in (balance, entry, sl, clamped_risk, allocation)):
+            raise ValueError("Non-finite position sizing input")
+        if balance <= 0 or not 0 < sl < entry:
+            raise ValueError("Invalid balance, entry or stop loss")
+        if not 0 < clamped_risk <= 10 or not 0 < allocation <= 100:
+            raise ValueError("Invalid risk or allocation percentage")
 
         stop_distance = entry - sl
-        stop_distance_pct = (stop_distance / entry) * 100.0
-        risk_usdt = balance * (clamped_risk / 100.0)
-
-        raw_position_usdt = (
-            risk_usdt / (stop_distance / entry)
-            if stop_distance > 0
-            else balance * 0.05
-        )
-        max_allowed_usdt = balance * (max_allocation_pct / 100.0)
-        recommended_usdt = min(raw_position_usdt, max_allowed_usdt)
-
-        # الحد الأدنى لباينانس Spot عادة ~10-12 USDT
-        if balance >= 12.0 and recommended_usdt < 12.0:
-            recommended_usdt = min(12.0, balance)
-
-        recommended_usdt = round(max(recommended_usdt, 0.0), 2)
-        recommended_qty = round(recommended_usdt / entry, 6) if entry > 0 else 0.0
-        actual_risk_usdt = round(recommended_qty * stop_distance, 2)
+        stop_distance_pct = stop_distance / entry * 100.0
+        risk_usdt = balance * clamped_risk / 100.0
+        cap = min(risk_usdt / (stop_distance / entry), balance * allocation / 100.0)
+        if cap < 12.0:
+            raise ValueError("Safe allocation below minimum order size (12 USDT)")
+        recommended_qty = math.floor(cap / entry * 1_000_000) / 1_000_000
+        recommended_usdt = recommended_qty * entry
+        if recommended_usdt < 12.0 or recommended_usdt > cap or recommended_qty * stop_distance > risk_usdt:
+            raise ValueError("Rounded quantity violates order or risk limits")
+        actual_risk_usdt = recommended_qty * stop_distance
 
         return {
             "symbol": sym,
