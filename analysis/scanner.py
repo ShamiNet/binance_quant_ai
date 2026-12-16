@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Any
@@ -202,6 +203,15 @@ class SpotMarketScanner:
         """التحقق من عمق سجل الطلبات (Order Book) للعملات المرشحة واستبعاد الضغط البيعي الحاد."""
         try:
             order_book = await exchange.fetch_order_book(signal.symbol, limit=20)
+            bids, asks = order_book.get("bids"), order_book.get("asks")
+            if not bids or not asks:
+                return None
+            for side in (bids[:20], asks[:20]):
+                for price, quantity, *_ in side:
+                    if not all(math.isfinite(float(v)) and float(v) > 0 for v in (price, quantity)):
+                        return None
+            if float(bids[0][0]) >= float(asks[0][0]):
+                return None
             flow = self.expert_filters.analyze_order_book_and_delta(
                 order_book=order_book,
                 df=df,
@@ -220,8 +230,8 @@ class SpotMarketScanner:
             ]
             return replace(signal, reasons=updated_reasons)
         except Exception as exc:
-            logger.debug("تخطي فحص دفتر الأوامر لـ %s: %s", signal.symbol, exc)
-            return signal
+            logger.debug("تعذر فحص دفتر الأوامر لـ %s: %s", signal.symbol, exc)
+            return None
 
     async def scan_market(
         self,
