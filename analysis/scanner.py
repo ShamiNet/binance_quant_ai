@@ -67,6 +67,7 @@ class SpotMarketScanner:
         timeframe: str,
         df: pd.DataFrame,
         btc_df: pd.DataFrame | None = None,
+        *, closed_only: bool = False,
     ) -> SpotSignal | None:
         if df is None or len(df) < 55:
             return None
@@ -77,8 +78,9 @@ class SpotMarketScanner:
             return None
         enriched = add_technical_indicators(df)
 
-        closed = enriched.iloc[-2]
-        prev = enriched.iloc[-3]
+        offset = 1 if closed_only else 2
+        closed = enriched.iloc[-offset]
+        prev = enriched.iloc[-offset - 1]
 
         close_price = float(closed["close"])
         ema_20 = float(closed["ema_20"])
@@ -116,7 +118,7 @@ class SpotMarketScanner:
         reasons.append(f"تدفق سيولة أعلى من المتوسط ({vol_ratio:.2f}x)")
 
         # فلتر الخبراء (المرحلة 1): حظر الدخول عند القمم والانحراف السلبي على الشمعة المغلقة
-        closed_window = enriched.iloc[:-1].copy()
+        closed_window = (enriched if closed_only else enriched.iloc[:-1]).copy()
         if "rsi" not in closed_window.columns and "rsi_14" in closed_window.columns:
             closed_window["rsi"] = closed_window["rsi_14"]
 
@@ -134,7 +136,8 @@ class SpotMarketScanner:
 
         ai_score: float | None = None
         if self.predictor is not None and self.predictor.is_ready:
-            ai_score = self.predictor.predict_probability(df, btc_df=btc_df)
+            ai_score = (self.predictor.predict_probability(df, btc_df=btc_df, closed_only=True)
+                        if closed_only else self.predictor.predict_probability(df, btc_df=btc_df))
             if ai_score is not None:
                 if ai_score < params["min_ai_confidence"]:
                     logger.info(
@@ -252,7 +255,9 @@ class SpotMarketScanner:
                 timeframe=timeframe,
                 limit=250,
             )
+            btc_df = fresh_closed_frame(btc_df, timeframe)
         except Exception as exc:
+            btc_df = None
             logger.warning("تعذر جلب السياق المرجعي للبيتكوين: %s", exc)
 
         signals: list[SpotSignal] = []
@@ -270,11 +275,13 @@ class SpotMarketScanner:
                             limit=250,
                         )
                     )
+                    df = fresh_closed_frame(df, timeframe)
                     signal = self.evaluate_dataframe(
                         symbol=symbol,
                         timeframe=timeframe,
                         df=df,
                         btc_df=btc_df,
+                        closed_only=True,
                     )
                     if signal is not None:
                         signal = await self._verify_mtf(signal, df)
