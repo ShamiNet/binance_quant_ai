@@ -197,7 +197,9 @@ class AdvancedRiskManager:
         }
 
         self.positions[sym] = record
-        self._save_state()
+        if not self._save_state():
+            self.positions.pop(sym, None)
+            raise RuntimeError("Guard registration could not be persisted")
         logger.info(
             f"تم تفعيل مراقب الحماية للصفقة {sym}: دخول={entry} | SL={sl} | TP1={tp1}"
         )
