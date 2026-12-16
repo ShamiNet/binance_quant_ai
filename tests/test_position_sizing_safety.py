@@ -71,3 +71,11 @@ class PositionSizingSafetyTests(unittest.TestCase):
             manager.register_position("BTC/USDT", 1., 100., 95., 110., 115.)
         self.assertEqual(manager.positions, {})
         manager._save_state.assert_called_once()
+
+
+    def test_estimated_break_even_covers_assumed_costs(self):
+        for entry in (0.01, 100., 100000.):
+            stop = AdvancedRiskManager._estimated_break_even(entry)
+            self.assertGreater(stop, entry * 1.0015)
+            self.assertGreaterEqual(stop * (1 - 0.0005) * (1 - 0.001) + 1e-12,
+                                    entry * (1 + 0.001))
