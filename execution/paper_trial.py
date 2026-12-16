@@ -227,10 +227,14 @@ class PaperTrial:
                   f'لم تتكون إشارة شراء مكتملة؛ الإشارة الحالية {report.get("signal", "غير متاحة")}'),
             check('advisory', 'تأكيد المستشار', action == 'BUY_NOW', action_reason, action_reason),
         ]
-        mtf = (filters.get('mtf_consensus') or {}).get('mtf_consensus_pct')
-        if isinstance(mtf, (int, float)) and math.isfinite(mtf):
-            checks.append(check('mtf', 'إجماع الفريمات', mtf >= 52., f'{display_number(mtf, 1)}%؛ بلغ شرط المستشار 52%',
-                                f'{display_number(mtf, 1)}%؛ أقل من شرط المستشار 52%'))
+        consensus = filters.get('mtf_consensus') or {}
+        mtf = consensus.get('mtf_consensus_pct')
+        complete = consensus.get('complete') is True
+        valid = isinstance(mtf, (int, float)) and not isinstance(mtf, bool) and math.isfinite(mtf) and 0 <= mtf <= 100
+        checks.append(check('mtf', 'إجماع الفريمات', complete and valid and mtf >= 52.,
+                            'بلغ شرط المستشار 52%',
+                            f'{display_number(mtf, 1)}%؛ أقل من شرط المستشار 52%' if complete and valid
+                            else 'بيانات إجماع الفريمات ناقصة أو غير صالحة'))
         ready = all(item['passed'] for item in checks)
         # Proximity alone is not a useful alert while the base quality gates fail.
         alert_eligible = all(item['passed'] for item in checks if item['code'] in {'confidence', 'model', 'freshness', 'anti_top'})
