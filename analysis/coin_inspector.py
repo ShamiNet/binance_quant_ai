@@ -9,6 +9,7 @@ import pandas as pd
 import ai.features as ai_features
 from ai.predictor import SpotAIPredictor
 from analysis.quant_filters import QuantExpertFilters
+from analysis.decision_contract import valid_mtf
 from config.settings import Settings
 from core.logger import get_logger
 from strategy.resolver import resolve_strategy, protection_levels
@@ -685,7 +686,7 @@ class CoinInspector:
         if final_signal in {"HOLD", "BOTTOM"} and last_prob >= threshold and not anti_top_now["blocked"]:
             final_signal = "BUY"
 
-        if final_signal == "BUY" and not mtf_consensus.get("complete", False):
+        if final_signal == "BUY" and not valid_mtf(mtf_consensus):
             final_signal = "FILTERED"
 
         if final_signal == "BUY" and mtf_consensus["mtf_consensus_pct"] < 35.0:
