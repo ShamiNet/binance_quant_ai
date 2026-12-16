@@ -162,12 +162,13 @@ class AdvancedRiskManager:
         if qty <= 0 or entry <= 0:
             raise ValueError("الكمية وسعر الدخول يجب أن يكونا أكبر من الصفر")
 
-        if sl <= 0 or sl >= entry:
-            sl = round(entry * 0.985, 8)
-        if tp1 <= entry:
-            tp1 = round(entry * 1.025, 8)
-
-        tp2 = float(take_profit_2) if (take_profit_2 and take_profit_2 > tp1) else round(entry + (tp1 - entry) * 1.6, 8)
+        if not 0 < sl < entry < tp1:
+            raise ValueError("Guard requires stop loss below entry and target above entry")
+        tp2 = float(take_profit_2) if take_profit_2 is not None else round(entry + (tp1 - entry) * 1.6, 8)
+        if not math.isfinite(tp2) or not tp2 > tp1:
+            raise ValueError("Second target must exceed first target")
+        if not 0 < round(sl, 8) < round(entry, 8) < round(tp1, 8) < round(tp2, 8):
+            raise ValueError("Guard price levels collapse at storage precision")
 
         record: Dict[str, Any] = {
             "symbol": sym,
