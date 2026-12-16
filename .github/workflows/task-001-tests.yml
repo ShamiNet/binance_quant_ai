@@ -4,6 +4,7 @@ on:
     branches:
       - ertiqaa/task-001-mtf-safety
       - ertiqaa/task-002-decision-contract
+      - ertiqaa/task-003-risk-safety
 permissions:
   contents: read
 jobs:
