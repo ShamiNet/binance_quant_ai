@@ -26,3 +26,20 @@ class PositionSizingSafetyTests(unittest.TestCase):
                        {"balance": 0}, {"risk": float("inf")}):
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
                 self.size(**kwargs)
+
+
+    def test_guard_rejects_nonfinite_before_persistence(self):
+        from unittest.mock import MagicMock
+        manager = AdvancedRiskManager.__new__(AdvancedRiskManager)
+        manager.positions = {}
+        manager._save_state = MagicMock()
+        for field in ("quantity", "entry_price", "stop_loss", "take_profit_1",
+                      "take_profit_2", "trailing_stop_pct"):
+            values = dict(symbol="BTC/USDT", quantity=1., entry_price=100.,
+                          stop_loss=95., take_profit_1=110., take_profit_2=115.,
+                          trailing_stop_pct=1.2)
+            values[field] = float("nan")
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                manager.register_position(**values)
+        self.assertEqual(manager.positions, {})
+        manager._save_state.assert_not_called()
