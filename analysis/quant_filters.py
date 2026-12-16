@@ -326,12 +326,14 @@ class QuantExpertFilters:
         details: Dict[str, Dict[str, Any]] = {}
         weighted_bull_score = 0.0
         total_weight = 0.0
+        missing_frames = []
         bullish_count = 0
         bearish_count = 0
 
         for tf in target_tfs:
             df = mtf_frames.get(tf)
             if df is None or len(df) < 30:
+                missing_frames.append(tf)
                 details[tf] = {
                     "timeframe": tf,
                     "bias": "NEUTRAL",
@@ -413,7 +415,13 @@ class QuantExpertFilters:
             overall_bias = "MIXED"
             summary_ar = "تباين بين الفريمات (حذر)"
 
+        if missing_frames:
+            overall_bias = "MIXED"
+            summary_ar = "بيانات الفريمات غير مكتملة: " + ", ".join(missing_frames)
+
         return {
+            "complete": not missing_frames,
+            "missing_frames": missing_frames,
             "mtf_consensus_pct": consensus_pct,
             "overall_bias": overall_bias,
             "summary_ar": summary_ar,
