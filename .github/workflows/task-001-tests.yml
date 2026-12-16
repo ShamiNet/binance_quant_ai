@@ -1,8 +1,9 @@
-name: Task 001 MTF tests
+name: Ertiqaa regression tests
 on:
   push:
     branches:
-      - ertiqaa/task-001-mtf-safety, ertiqaa/task-002-decision-contract
+      - ertiqaa/task-001-mtf-safety
+      - ertiqaa/task-002-decision-contract
 permissions:
   contents: read
 jobs:
